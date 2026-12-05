@@ -24,7 +24,7 @@ router = APIRouter(prefix="/api/v1/admin", tags=["admin"])
 _BEARER_PREFIX = "bearer "
 
 
-def get_admin_access(
+def get_admin_identity(
     authorization: str | None = Header(default=None),
     session: Session = Depends(get_session),
 ) -> AdminAccess | None:
@@ -37,6 +37,16 @@ def get_admin_access(
     if authorization is None or not authorization.lower().startswith(_BEARER_PREFIX):
         return None
     return resolve_admin_access(authorization[len(_BEARER_PREFIX):].strip(), session)
+
+
+class GlobalAdminRequired(Exception):
+    pass
+
+
+def get_admin_access(access: AdminAccess | None = Depends(get_admin_identity)) -> AdminAccess | None:
+    if access is not None and access.is_prilavok_market_admin:
+        raise GlobalAdminRequired()
+    return access
 
 
 def admin_access_denied() -> JSONResponse:

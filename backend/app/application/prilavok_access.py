@@ -1,0 +1,250 @@
+from dataclasses import dataclass
+
+from sqlalchemy import Boolean, bindparam, text
+from sqlalchemy.orm import Session
+
+from app.admin.admin_access import AdminAccess
+
+MAX_ID = 2**53 - 1
+MAX_TELEGRAM_ID = 2**52 - 1
+
+
+class PrilavokAccessError(Exception):
+    def __init__(self, status: int, code: str, message: str):
+        super().__init__(message)
+        self.status = status
+        self.code = code
+
+
+def access_denied() -> PrilavokAccessError:
+    return PrilavokAccessError(403, "ACCESS_DENIED", "Нет доступа к этой операции")
+
+
+def not_found() -> PrilavokAccessError:
+    return PrilavokAccessError(404, "NOT_FOUND", "Запись не найдена")
+
+
+@dataclass(frozen=True)
+class PrilavokSeller:
+    seller_id: int
+    name: str
+    market_id: int | None
+    market_name: str | None
+
+
+@dataclass(frozen=True)
+class PrilavokGrant:
+    grant_id: int
+    telegram_user_id: int
+    username: str | None
+    seller_id: int | None
+    market_id: int | None
+    active: bool
+
+
+# Both listing and returning a specific seller use the same permission predicate.
+# Direct grants rely on participation. Only operator access depends on an active market.
+_VISIBLE_SELLERS = """
+    SELECT s.id AS seller_id, u.name, p.market_id, m.name AS market_name
+    FROM PrilavokSellerMarket p
+    JOIN Seller s ON s.id = p.seller_id
+    JOIN users u ON u.id_user = s.user_id
+    LEFT JOIN Market m ON m.id = p.market_id
+    WHERE s.is_active = TRUE AND EXISTS (
+        SELECT 1 FROM PrilavokGrant g
+        WHERE g.telegram_user_id = :telegram_user_id AND g.revoked_at IS NULL
+          AND (g.seller_id = s.id OR (m.is_active = TRUE AND g.market_id = p.market_id))
+    )
+"""
+
+_GRANT_COLUMNS = """
+    g.id AS grant_id, g.telegram_user_id, g.username, g.seller_id, g.market_id,
+    g.revoked_at IS NULL AS active
+"""
+
+# The same scope is applied to lists and to writes. The locking query on writes
+# reads current seller/market state even when authentication already used the session.
+_DELEGATED_SELLERS = """
+    SELECT s.id
+    FROM Seller s
+    JOIN PrilavokSellerMarket p ON p.seller_id = s.id
+    JOIN Market m ON m.id = p.market_id
+    JOIN PrilavokMarketAdminMarket a ON a.market_id = m.id
+    WHERE s.is_active = TRUE AND m.is_active = TRUE AND a.admin_id = :admin_id
+"""
+
+
+class PrilavokAccess:
+    def __init__(self, session: Session):
+        self.session = session
+
+    def list_sellers(self, telegram_user_id: int, *, after_id: int, limit: int) -> list[PrilavokSeller]:
+        rows = self.session.execute(text(_VISIBLE_SELLERS + """
+            AND s.id > :after_id ORDER BY s.id LIMIT :limit
+        """), {"telegram_user_id": telegram_user_id, "after_id": after_id, "limit": limit}).mappings()
+        return [PrilavokSeller(**row) for row in rows]
+
+    def require_seller(self, telegram_user_id: int, seller_id: int) -> PrilavokSeller:
+        row = self.session.execute(text(_VISIBLE_SELLERS + " AND s.id = :seller_id"), {
+            "telegram_user_id": telegram_user_id, "seller_id": seller_id,
+        }).mappings().one_or_none()
+        if row is None:
+            raise access_denied()
+        return PrilavokSeller(**row)
+
+    def list_grants(
+        self, admin: AdminAccess, *, seller_id: int | None, market_id: int | None,
+        active: bool | None, after_id: int, limit: int,
+    ) -> list[PrilavokGrant]:
+        query = f"""
+            SELECT {_GRANT_COLUMNS}
+            FROM PrilavokGrant g
+            WHERE g.id > :after_id
+              AND (:seller_id IS NULL OR g.seller_id = :seller_id)
+              AND (:market_id IS NULL OR g.market_id = :market_id)
+              AND (:active IS NULL OR (g.revoked_at IS NULL) = :active)
+        """
+        if admin.is_prilavok_market_admin:
+            query += f" AND g.seller_id IN ({_DELEGATED_SELLERS})"
+        statement = text(query + " ORDER BY g.id LIMIT :limit").columns(active=Boolean)
+        rows = self.session.execute(statement, {
+            "after_id": after_id, "limit": limit, "seller_id": seller_id, "market_id": market_id,
+            "active": active, "admin_id": admin.admin_id,
+        }).mappings()
+        return [PrilavokGrant(**row) for row in rows]
+
+    def create_grant(
+        self, admin: AdminAccess, *, telegram_user_id: int, seller_id: int | None,
+        market_id: int | None, username: str | None, update_username: bool,
+    ) -> tuple[PrilavokGrant, bool]:
+        self._lock_admin(admin)
+        if admin.is_prilavok_market_admin:
+            self._require_delegated_seller(admin.admin_id, seller_id)
+
+        # Lock the target before looking up the grant so two issuers cannot
+        # both create or reactivate it. The unique keys also protect the table.
+        if seller_id is not None:
+            self._lock_seller(seller_id)
+            participating = self.session.execute(text("""
+                SELECT seller_id FROM PrilavokSellerMarket WHERE seller_id = :id FOR UPDATE
+            """), {"id": seller_id}).scalar_one_or_none()
+            if participating is None:
+                raise PrilavokAccessError(422, "VALIDATION_ERROR", "Подтвердите участие продавца в пилоте")
+        else:
+            self._lock_market(market_id)
+
+        params = {
+            "telegram_user_id": telegram_user_id, "seller_id": seller_id, "market_id": market_id,
+            "username": username,
+        }
+        existing = self.session.execute(text(f"""
+            SELECT {_GRANT_COLUMNS} FROM PrilavokGrant g
+            WHERE g.telegram_user_id = :telegram_user_id
+              AND g.seller_id <=> :seller_id AND g.market_id <=> :market_id
+            FOR UPDATE
+        """), params).mappings().one_or_none()
+        if existing is None:
+            grant_id = self.session.execute(text("""
+                INSERT INTO PrilavokGrant (telegram_user_id, seller_id, market_id, username)
+                VALUES (:telegram_user_id, :seller_id, :market_id, :username)
+            """), params).lastrowid
+            self._audit(grant_id, admin.admin_id, "grant")
+            return PrilavokGrant(grant_id=grant_id, **params, active=True), True
+
+        grant_id = existing["grant_id"]
+        if not update_username:
+            params["username"] = existing["username"]
+        if not existing["active"] or params["username"] != existing["username"]:
+            self.session.execute(text("""
+                UPDATE PrilavokGrant SET revoked_at = NULL, username = :username WHERE id = :id
+            """), {"id": grant_id, "username": params["username"]})
+            self._audit(grant_id, admin.admin_id, "rename" if existing["active"] else "reactivate")
+        return PrilavokGrant(grant_id=grant_id, **params, active=True), False
+
+    def revoke_grant(self, admin: AdminAccess, grant_id: int) -> None:
+        self._lock_admin(admin)
+        if admin.is_prilavok_market_admin:
+            target = self.session.execute(text("""
+                SELECT seller_id FROM PrilavokGrant WHERE id = :id
+            """), {"id": grant_id}).scalar_one_or_none()
+            self._require_delegated_seller(admin.admin_id, target)
+
+        revoked = self.session.execute(text("""
+            SELECT revoked_at IS NOT NULL FROM PrilavokGrant WHERE id = :id FOR UPDATE
+        """), {"id": grant_id}).scalar_one_or_none()
+        if revoked is None:
+            raise not_found()
+        if not revoked:
+            self.session.execute(text("""
+                UPDATE PrilavokGrant SET revoked_at = UTC_TIMESTAMP(6) WHERE id = :id
+            """), {"id": grant_id})
+            self._audit(grant_id, admin.admin_id, "revoke")
+
+    def set_seller_market(self, admin: AdminAccess, seller_id: int, market_id: int | None) -> None:
+        self._lock_admin(admin)
+        if admin.is_prilavok_market_admin:
+            raise access_denied()
+        self._lock_seller(seller_id)
+        if market_id is not None:
+            self._lock_market(market_id)
+        self.session.execute(text("""
+            INSERT INTO PrilavokSellerMarket (seller_id, market_id, confirmed_by, confirmed_at)
+            VALUES (:seller_id, :market_id, :admin_id, UTC_TIMESTAMP(6))
+            ON DUPLICATE KEY UPDATE
+                market_id = :market_id, confirmed_by = :admin_id, confirmed_at = UTC_TIMESTAMP(6)
+        """), {"seller_id": seller_id, "market_id": market_id, "admin_id": admin.admin_id})
+
+    def _lock_admin(self, admin: AdminAccess) -> None:
+        row = self.session.execute(text("""
+            SELECT is_active, is_prilavok_market_admin FROM Administrator WHERE id = :id FOR SHARE
+        """), {"id": admin.admin_id}).one_or_none()
+        if row is None or not row.is_active or bool(row.is_prilavok_market_admin) != admin.is_prilavok_market_admin:
+            raise access_denied()
+
+    def _require_delegated_seller(self, admin_id: int, seller_id: int | None) -> None:
+        if seller_id is None or self.session.execute(text(_DELEGATED_SELLERS + """
+            AND s.id = :seller_id FOR UPDATE OF s, p, m
+        """), {"admin_id": admin_id, "seller_id": seller_id}).scalar_one_or_none() is None:
+            raise access_denied()
+
+    def _lock_seller(self, seller_id: int) -> None:
+        if self.session.execute(text("""
+            SELECT id FROM Seller WHERE id = :id FOR UPDATE
+        """), {"id": seller_id}).scalar_one_or_none() is None:
+            raise not_found()
+
+    def _lock_market(self, market_id: int | None) -> None:
+        if self.session.execute(text("""
+            SELECT id FROM Market WHERE id = :id FOR UPDATE
+        """), {"id": market_id}).scalar_one_or_none() is None:
+            raise not_found()
+
+    def _audit(self, grant_id: int, admin_id: int, operation: str) -> None:
+        self.session.execute(text("""
+            INSERT INTO PrilavokGrantAudit (grant_id, admin_id, operation, created_at)
+            VALUES (:grant_id, :admin_id, :operation, UTC_TIMESTAMP(6))
+        """), {"grant_id": grant_id, "admin_id": admin_id, "operation": operation})
+
+
+def replace_market_admin_markets(session: Session, admin_id: int, market_ids: list[int]) -> None:
+    if session.execute(text("""
+        SELECT id FROM Administrator WHERE id = :id FOR UPDATE
+    """), {"id": admin_id}).scalar_one_or_none() is None:
+        raise not_found()
+
+    markets = sorted(set(market_ids))
+    if markets:
+        select_markets = text("SELECT id FROM Market WHERE id IN :ids FOR SHARE").bindparams(
+            bindparam("ids", expanding=True)
+        )
+        if sorted(session.scalars(select_markets, {"ids": markets}).all()) != markets:
+            raise not_found()
+
+    session.execute(text("""
+        UPDATE Administrator SET is_prilavok_market_admin = TRUE WHERE id = :id
+    """), {"id": admin_id})
+    session.execute(text("DELETE FROM PrilavokMarketAdminMarket WHERE admin_id = :id"), {"id": admin_id})
+    if markets:
+        session.execute(text("""
+            INSERT INTO PrilavokMarketAdminMarket (admin_id, market_id) VALUES (:admin_id, :market_id)
+        """), [{"admin_id": admin_id, "market_id": market_id} for market_id in markets])

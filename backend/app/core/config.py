@@ -1,4 +1,9 @@
+from typing import Literal
+
+from pydantic import Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+PrilavokCurrency = Literal["RUB", "UZS", "MAD", "EUR", "USD"]
 
 
 class Settings(BaseSettings):
@@ -16,6 +21,9 @@ class Settings(BaseSettings):
     s3_endpoint_url: str = ""
     s3_public_base_url: str = ""
     test_db_name: str = ""
+    prilavok_enabled: bool = False
+    prilavok_service_token: SecretStr = SecretStr("")
+    prilavok_market_currencies: dict[int, PrilavokCurrency] = Field(default_factory=dict)
 
 
 settings = Settings()

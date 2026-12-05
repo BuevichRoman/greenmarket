@@ -13,7 +13,7 @@ relationship().
 
 from datetime import date, datetime
 
-from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, func
+from sqlalchemy import Boolean, Date, DateTime, ForeignKey, Integer, Numeric, String, Text, false, func
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
 from app.infrastructure.database import Base
@@ -146,6 +146,7 @@ class Administrator(Base):
     id: Mapped[int] = mapped_column(Integer, primary_key=True, autoincrement=True)
     user_id: Mapped[int] = mapped_column(Integer)
     is_active: Mapped[bool] = mapped_column(Boolean)
+    is_prilavok_market_admin: Mapped[bool] = mapped_column(Boolean, server_default=false())
     access_token: Mapped[str | None] = mapped_column(String(64))
     activation_code: Mapped[str | None] = mapped_column(String(32))
     activation_code_expires_at: Mapped[datetime | None] = mapped_column(DateTime)

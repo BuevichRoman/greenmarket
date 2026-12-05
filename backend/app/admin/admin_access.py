@@ -9,6 +9,7 @@ from app.infrastructure.repositories.administrator_repository import Administrat
 class AdminAccess:
     admin_id: int
     user_id: int
+    is_prilavok_market_admin: bool = False
 
 
 def resolve_admin_access(access_token: str, session: Session) -> AdminAccess | None:
@@ -24,4 +25,8 @@ def resolve_admin_access(access_token: str, session: Session) -> AdminAccess | N
     administrator = AdministratorRepository(session).find_by_access_token(access_token)
     if administrator is None or not administrator.is_active:
         return None
-    return AdminAccess(admin_id=administrator.id, user_id=administrator.user_id)
+    return AdminAccess(
+        admin_id=administrator.id,
+        user_id=administrator.user_id,
+        is_prilavok_market_admin=administrator.is_prilavok_market_admin,
+    )
