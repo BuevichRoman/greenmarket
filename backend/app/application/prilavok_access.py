@@ -10,10 +10,15 @@ MAX_TELEGRAM_ID = 2**52 - 1
 
 
 class PrilavokAccessError(Exception):
-    def __init__(self, status: int, code: str, message: str):
+    def __init__(
+        self, status: int, code: str, message: str, *,
+        items: list[dict[str, str]] | None = None, headers: dict[str, str] | None = None,
+    ):
         super().__init__(message)
         self.status = status
         self.code = code
+        self.items = items
+        self.headers = headers
 
 
 def access_denied() -> PrilavokAccessError:

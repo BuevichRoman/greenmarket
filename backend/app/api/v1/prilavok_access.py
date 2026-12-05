@@ -7,7 +7,7 @@ from fastapi import APIRouter, Depends, Header, Path, Query, Request
 from fastapi.exceptions import RequestValidationError
 from fastapi.routing import APIRoute
 from pydantic import BaseModel
-from sqlalchemy.exc import OperationalError
+from sqlalchemy.exc import DBAPIError, TimeoutError as PoolTimeout
 from sqlalchemy.orm import Session
 
 from app.application.prilavok_access import (
@@ -35,7 +35,7 @@ class PrilavokRoute(APIRoute):
                 return await dispatch(request)
             except RequestValidationError as exc:
                 raise PrilavokAccessError(422, "VALIDATION_ERROR", "Ошибка валидации запроса") from exc
-            except OperationalError as exc:
+            except (DBAPIError, PoolTimeout) as exc:
                 raise PrilavokAccessError(503, "TEMPORARY_FAILURE", "Сервис временно недоступен") from exc
 
         return handler

@@ -1,4 +1,5 @@
 from collections.abc import Sequence
+from contextlib import contextmanager
 from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -6,6 +7,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.infrastructure.models import Product, ProductGroup
 from app.infrastructure.prilavok_models import PrilavokOffer, PrilavokSubmission
 
 
@@ -39,6 +41,30 @@ class PrilavokCatalogRepository:
             offers = offers.where(PrilavokOffer.offer_id > after_id)
         return list(self.session.scalars(offers.order_by(PrilavokOffer.offer_id).limit(limit)))
 
+    def suggest_products(self, search: str, limit: int) -> list[tuple[Product, ProductGroup]]:
+        name = Product.name.collate("utf8mb4_0900_ai_ci")
+        literal = search.replace("!", "!!").replace("%", "!%").replace("_", "!_")
+        query = (
+            select(Product, ProductGroup)
+            .join(ProductGroup)
+            .where(Product.is_active.is_(True), ProductGroup.is_active.is_(True), name.like(f"%{literal}%", escape="!"))
+            .order_by(name, Product.id)
+            .limit(limit)
+        )
+        return [(product, group) for product, group in self.session.execute(query)]
+
+    def active_product_ids(self, product_ids: set[int], *, lock: bool = False) -> set[int]:
+        if not product_ids:
+            return set()
+        query = (
+            select(Product.id)
+            .join(ProductGroup)
+            .where(Product.id.in_(product_ids), Product.is_active.is_(True), ProductGroup.is_active.is_(True))
+        )
+        if lock:
+            query = query.suffix_with("FOR SHARE NOWAIT", dialect="mysql")
+        return set(self.session.scalars(query))
+
     def get_submission(self, seller_id: int, submission_id: str) -> PrilavokSubmission | None:
         return self.session.scalar(_submission_query(seller_id, submission_id))
 
@@ -59,6 +85,19 @@ class PrilavokCatalogRepository:
         self.session.add(submission)
         self.session.flush()
         return submission
+
+    @contextmanager
+    def short_lock_wait(self):
+        """Bound DML waits on both unique and foreign keys without changing pooled defaults."""
+        connection = self.session.connection()
+        previous = connection.exec_driver_sql("SELECT @@SESSION.innodb_lock_wait_timeout").scalar_one()
+        connection.exec_driver_sql("SET SESSION innodb_lock_wait_timeout = 2")
+        try:
+            with self.session.begin_nested():
+                yield
+        finally:
+            if not connection.invalidated:
+                connection.exec_driver_sql("SET SESSION innodb_lock_wait_timeout = %s", (previous,))
 
     def lock_submission(self, seller_id: int, submission_id: str) -> PrilavokSubmission | None:
         """Lock and refresh the row. MySQL error 3572 signals contention."""

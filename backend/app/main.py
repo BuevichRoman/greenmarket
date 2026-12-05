@@ -15,6 +15,7 @@ from app.api.v1.admin_profile import router as admin_profile_router
 from app.api.v1.catalog import router as catalog_router
 from app.api.v1.photos import router as photos_router
 from app.api.v1.prilavok_access import router as prilavok_access_router
+from app.api.v1.prilavok_catalog import router as prilavok_catalog_router
 from app.api.v1.publications import router as publications_router
 from app.api.v1.schemas import error_response
 from app.api.v1.seller import router as seller_router
@@ -51,6 +52,7 @@ app.include_router(admin_markets_router)
 app.include_router(admin_moderation_router)
 app.include_router(admin_profile_router)
 app.include_router(prilavok_access_router)
+app.include_router(prilavok_catalog_router)
 app.include_router(admin_prilavok_router)
 
 
@@ -61,7 +63,10 @@ async def global_admin_required_handler(request, exc: GlobalAdminRequired):
 
 @app.exception_handler(PrilavokAccessError)
 async def prilavok_access_error_handler(request, exc: PrilavokAccessError):
-    return JSONResponse(status_code=exc.status, content={"error": {"code": exc.code, "message": str(exc)}})
+    error = {"code": exc.code, "message": str(exc)}
+    if exc.items:
+        error["items"] = exc.items
+    return JSONResponse(status_code=exc.status, content={"error": error}, headers=exc.headers)
 
 
 @app.exception_handler(RequestValidationError)

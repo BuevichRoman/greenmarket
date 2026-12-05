@@ -3,7 +3,6 @@ from pathlib import Path
 from unittest.mock import patch
 
 import pytest
-from fastapi import APIRouter, Depends, Request
 from fastapi.testclient import TestClient
 from pydantic import SecretStr
 from sqlalchemy import text
@@ -137,34 +136,14 @@ def pilot(client, committing_session, monkeypatch):
     return market_ids, seller_ids, admins, gm, admin_a, admin_b, grant_ids
 
 
-@pytest.fixture
-def catalog_probes(monkeypatch):
-    """Mount PRL-04-shaped test endpoints around the PRL-03A dependency."""
-    from app.api.v1.prilavok_access import require_prilavok_seller
-
-    router = APIRouter(dependency_overrides_provider=app)
-
-    @router.get(f"{SELLERS}/{{seller_id}}/offers", dependencies=[Depends(require_prilavok_seller)])
-    def catalog(seller_id: int, session=Depends(get_session)):
-        return {"seller_id": seller_id, "offer_ids": [
-            item.offer_id for item in PrilavokCatalogRepository(session).list_offers(seller_id)
-        ]}
-
-    @router.get(f"{SELLERS}/{{seller_id}}/product-suggestions", dependencies=[Depends(require_prilavok_seller)])
-    def suggestions():
-        return {"items": []}
-
-    @router.post(f"{SELLERS}/{{seller_id}}/submissions", dependencies=[Depends(require_prilavok_seller)])
-    async def submit(request: Request):
-        await request.form()
-        return {"authorized": True}
-
-    # Keep these routes out of the production app and restore its routing even after a failure.
-    monkeypatch.setattr(app.router, "routes", [*app.router.routes, *router.routes])
-
-
 def read_catalog(client, seller_id, actor):
     return client.get(f"{SELLERS}/{seller_id}/offers", headers=bot(actor))
+
+
+def catalog_offer_ids(client, seller_id, actor):
+    response = read_catalog(client, seller_id, actor)
+    assert response.status_code == 200, response.text
+    return [offer["offer_id"] for offer in response.json()["items"]]
 
 
 def test_fixture_areas_union_deduplication_and_cursor(client, pilot):
@@ -187,7 +166,7 @@ def test_fixture_areas_union_deduplication_and_cursor(client, pilot):
     assert rest["next_after"] is None
 
 
-def test_profile_edit_move_and_reset_preserve_seller_catalog(client, pilot, catalog_probes, committing_session):
+def test_profile_edit_move_and_reset_preserve_seller_catalog(client, pilot, committing_session):
     markets, sellers, _, gm, admin_a, admin_b, ids = pilot
     seller = sellers[ACCESS_CASES["confirmed_move"]["seller_id"]]
     success = CASES["gm_success"]
@@ -200,25 +179,24 @@ def test_profile_edit_move_and_reset_preserve_seller_catalog(client, pilot, cata
         PrilavokOfferInput(item["draft_item_id"], item["name"]) for item in success["manifest"]["items"]
     ])
     offer_ids = [offer.offer_id for offer in saved]
-    expected = {"seller_id": seller, "offer_ids": offer_ids}
 
-    assert read_catalog(client, seller, "seller_a1").json() == expected
-    assert read_catalog(client, seller, "operator_a").json() == expected
+    assert catalog_offer_ids(client, seller, "seller_a1") == offer_ids
+    assert catalog_offer_ids(client, seller, "operator_a") == offer_ids
     assert client.put("/api/v1/seller/profile", json={
         "access_token": "prl03a-seller-101", "market_id": str(markets[20]),
     }).status_code == 200
-    assert read_catalog(client, seller, "operator_a").json() == expected
+    assert catalog_offer_ids(client, seller, "operator_a") == offer_ids
     error_is(read_catalog(client, seller, "operator_b"), 403, "ACCESS_DENIED")
 
     assert set_market(client, gm, seller, markets[20]).json() == {"seller_id": seller, "market_id": markets[20]}
-    assert read_catalog(client, seller, "seller_a1").json() == expected
-    assert read_catalog(client, seller, "operator_b").json() == expected
+    assert catalog_offer_ids(client, seller, "seller_a1") == offer_ids
+    assert catalog_offer_ids(client, seller, "operator_b") == offer_ids
     error_is(read_catalog(client, seller, "operator_a"), 403, "ACCESS_DENIED")
     error_is(revoke(client, admin_a, ids["seller_a1_second"]), 403, "ACCESS_DENIED")
     assert revoke(client, admin_b, ids["seller_a1_second"]).status_code == 204
 
     assert set_market(client, gm, seller, None).json() == {"seller_id": seller, "market_id": None}
-    assert read_catalog(client, seller, "seller_a1").json() == expected
+    assert catalog_offer_ids(client, seller, "seller_a1") == offer_ids
     error_is(read_catalog(client, seller, "operator_b"), 403, "ACCESS_DENIED")
     assert client.get(SELLERS, headers=bot("seller_a1")).json()["items"][0] == {
         "seller_id": seller, "name": CASES["sellers"][0]["name"],
@@ -226,7 +204,7 @@ def test_profile_edit_move_and_reset_preserve_seller_catalog(client, pilot, cata
     }
 
 
-def test_revoking_independent_grants_and_deactivating_market_and_seller(client, pilot, catalog_probes):
+def test_revoking_independent_grants_and_deactivating_market_and_seller(client, pilot):
     markets, sellers, _, gm, admin_a, _, ids = pilot
     seller = sellers[101]
     assert read_catalog(client, seller, "seller_a1_second").status_code == 200
@@ -310,7 +288,7 @@ def test_delegated_grants_follow_fixture_matrix_scope_and_audit(client, pilot, c
 
 
 def test_pilot_authentication_flags_validation_and_no_denied_writes(
-    client, pilot, catalog_probes, committing_session, monkeypatch,
+    client, pilot, committing_session, monkeypatch,
 ):
     markets, sellers, _, gm, *_ = pilot
 
@@ -328,7 +306,9 @@ def test_pilot_authentication_flags_validation_and_no_denied_writes(
     for method, suffix in (("GET", "offers"), ("GET", "product-suggestions"), ("POST", "submissions")):
         path = f"{SELLERS}/{seller}/{suffix}"
         options = {"files": {"manifest": ("manifest.json", "{}", "application/json")}} if method == "POST" else {}
-        with patch("starlette.requests.Request.form", side_effect=AssertionError("read before access check")):
+        if suffix == "product-suggestions":
+            options = {"params": {"q": "pilot"}}
+        with patch("starlette.requests.Request.stream", side_effect=AssertionError("read before access check")):
             error_is(client.request(method, path, headers=bot("operator_a"), **options), 403, "ACCESS_DENIED")
             error_is(client.request(method, path, headers=bot("unlinked"), **options), 403, "ACCESS_DENIED")
             error_is(client.request(method, path, **options), 401, "UNAUTHENTICATED")
@@ -336,7 +316,11 @@ def test_pilot_authentication_flags_validation_and_no_denied_writes(
             monkeypatch.setattr(settings, "prilavok_enabled", False)
             error_is(client.request(method, path, headers=bot("operator_b"), **options), 404, "PRILAVOK_DISABLED")
             monkeypatch.setattr(settings, "prilavok_enabled", True)
-        assert client.request(method, path, headers=bot("operator_b"), **options).status_code == 200
+        authorized = client.request(method, path, headers=bot("operator_b"), **options)
+        if method == "POST":
+            error_is(authorized, 422, "VALIDATION_ERROR")
+        else:
+            assert authorized.status_code == 200
 
     error_is(client.get(SELLERS), 401, "UNAUTHENTICATED")
     for value in (b"0", b"900001.0", b"\xb2", b"4503599627370496", b"1" * 250):

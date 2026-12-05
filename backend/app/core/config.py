@@ -23,6 +23,7 @@ class Settings(BaseSettings):
     test_db_name: str = ""
     prilavok_enabled: bool = False
     prilavok_service_token: SecretStr = SecretStr("")
+    prilavok_s3_bucket: str = ""
     prilavok_market_currencies: dict[int, PrilavokCurrency] = Field(default_factory=dict)
 
 
