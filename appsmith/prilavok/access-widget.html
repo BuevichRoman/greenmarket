@@ -1,0 +1,450 @@
+<style>
+  :root {
+    color: #172620;
+    background: #f6f8f6;
+    font: 15px/1.5 system-ui, sans-serif;
+    --line: #d3ddd6;
+    --muted: #465850;
+    --green: #245c43;
+  }
+
+  * { box-sizing: border-box; }
+  [hidden] { display: none !important; }
+  body { margin: 0; }
+  .access { max-width: 1100px; margin: auto; padding: 24px clamp(14px, 3vw, 36px); }
+  h1, h2, p { margin: 0; }
+  h1 { font-size: clamp(24px, 4vw, 32px); line-height: 1.15; }
+  h2 { font-size: 19px; line-height: 1.3; }
+  .caption, .hint { color: var(--muted); font-size: 13px; }
+  .caption { margin-top: 5px; }
+  .heading, .list-heading, .actions {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+
+  form, .list { margin-top: 20px; border: 1px solid var(--line); border-radius: 8px; background: #fff; }
+  form, .list-heading { padding: 16px; }
+  fieldset { margin: 0; padding: 0; border: 0; min-width: 0; }
+  .fields {
+    display: grid;
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+    gap: 12px 16px;
+    margin: 14px 0;
+  }
+  .fields > div { min-width: 0; }
+  label { display: block; font-weight: 600; margin-bottom: 4px; }
+  input, select, button { font: inherit; }
+  input, select, button {
+    border: 1px solid #879c90;
+    border-radius: 6px;
+    min-height: 42px;
+    padding: 6px 12px;
+    color: inherit;
+    background: #fff;
+  }
+  input, select { width: 100%; }
+  button { cursor: pointer; font-weight: 600; }
+  button:hover:not(:disabled) { background: #edf3ee; }
+  button:disabled, fieldset:disabled button { cursor: default; opacity: .6; }
+  :focus-visible { outline: 2px solid #1c6f4a; outline-offset: 3px; }
+  .primary { color: #fff; background: var(--green); border-color: var(--green); }
+  .primary:hover:not(:disabled) { background: #1b4b36; }
+  .danger { color: #8d2924; border-color: #b97973; }
+  .hint { margin-top: 3px; }
+  .feedback:not(:empty) { margin-top: 12px; }
+  #error:not(:empty), .confirmation {
+    padding: 10px 12px;
+    border-radius: 6px;
+    background: #fff3f1;
+    color: #822821;
+  }
+  #notice { color: #21563e; }
+  .confirmation { margin: 0 16px 12px; }
+  .confirmation .actions { justify-content: start; margin-top: 8px; }
+  .table-scroll { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; text-align: left; }
+  th, td { padding: 9px 16px; border-top: 1px solid var(--line); }
+  th { background: #f5f8f5; color: var(--muted); font-size: 13px; }
+  .number { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .active { color: #21563e; }
+  .revoked { color: var(--muted); }
+  .empty, .list-footer { padding: 0 16px 16px; }
+  td button { min-height: 36px; }
+  .list-footer { display: flex; gap: 8px; flex-wrap: wrap; padding-top: 12px; }
+
+  @media (max-width: 520px) {
+    .access { padding-top: 16px; }
+    .fields { grid-template-columns: minmax(0, 1fr); }
+    th, td { padding-inline: 12px; }
+  }
+</style>
+
+<main class="access" lang="ru" aria-labelledby="access-title">
+  <header class="heading">
+    <div>
+      <h1 id="access-title">Telegram-доступ к «Прилавку»</h1>
+      <p id="session-role" class="caption"></p>
+    </div>
+    <div class="actions">
+      <button type="button" id="reload" disabled>Обновить список</button>
+      <button type="button" id="session-logout" hidden>Выйти</button>
+    </div>
+  </header>
+
+  <p id="progress" class="feedback caption" role="status"></p>
+  <p id="notice" class="feedback" role="status"></p>
+  <p id="error" class="feedback" role="alert"></p>
+
+  <form id="session-form" hidden>
+    <label for="session-token">Токен тестового администратора</label>
+    <div class="fields">
+      <input id="session-token" type="password" autocomplete="off" required>
+      <button type="submit" class="primary" id="session-login">Войти</button>
+    </div>
+  </form>
+
+  <form id="grant-form" aria-labelledby="grant-heading" hidden>
+    <h2 id="grant-heading">Выдать доступ</h2>
+    <fieldset id="grant-fields">
+      <div class="fields">
+        <div>
+          <label for="telegram-id">Telegram ID</label>
+          <input id="telegram-id" type="text" inputmode="numeric" autocomplete="off" required aria-describedby="telegram-hint">
+          <p id="telegram-hint" class="hint">Возьмите ID, подтверждённый владельцем тестового бота.</p>
+        </div>
+        <div>
+          <label for="username">@username (необязательно)</label>
+          <input id="username" type="text" autocomplete="off" autocapitalize="off" spellcheck="false">
+        </div>
+        <div id="target-type">
+          <label for="target">Доступ к каталогу</label>
+          <select id="target">
+            <option value="seller">Продавец</option>
+            <option id="market-option" value="market" hidden disabled>Рынок (для оператора)</option>
+          </select>
+        </div>
+        <div>
+          <label for="target-id" id="target-id-label">ID продавца</label>
+          <input id="target-id" type="text" inputmode="numeric" autocomplete="off" required>
+        </div>
+      </div>
+      <button id="issue" type="submit" class="primary">Выдать доступ</button>
+    </fieldset>
+  </form>
+
+  <section id="list" class="list" aria-labelledby="list-heading" hidden>
+    <header class="list-heading">
+      <h2 id="list-heading">Привязки</h2>
+      <p id="shown" class="caption"></p>
+    </header>
+    <div id="confirmation" class="confirmation" hidden>
+      <p id="confirm-text" role="status"></p>
+      <div class="actions">
+        <button id="confirm-revoke" type="button" class="danger">Подтвердить отзыв</button>
+        <button id="cancel-revoke" type="button">Отмена</button>
+      </div>
+    </div>
+    <p id="empty" class="empty caption" hidden>На этой странице нет доступных привязок.</p>
+    <div id="table-scroll" class="table-scroll" role="region" aria-label="Список привязок" tabindex="0">
+      <table>
+        <thead>
+          <tr>
+            <th scope="col">Привязка</th>
+            <th scope="col">Telegram ID</th>
+            <th scope="col">@username</th>
+            <th scope="col">Цель</th>
+            <th scope="col">Состояние</th>
+            <th scope="col">Действие</th>
+          </tr>
+        </thead>
+        <tbody id="grant-rows"></tbody>
+      </table>
+    </div>
+    <div id="list-footer" class="list-footer" hidden>
+      <button type="button" id="previous">Предыдущая страница</button>
+      <button type="button" id="more">Следующая страница</button>
+    </div>
+  </section>
+</main>
+
+<script>
+(() => {
+  const element = (id) => document.getElementById(id);
+  const form = element("grant-form");
+  const target = element("target");
+  const error = element("error");
+  const notice = element("notice");
+  const reload = element("reload");
+  const sessionForm = element("session-form");
+  const sessionToken = element("session-token");
+  const sessionLogout = element("session-logout");
+  const hasAppsmith = typeof appsmith !== "undefined";
+  const more = element("more");
+  const previous = element("previous");
+  let sessionId;
+  let sessionChangeTimer = null;
+  let role = null;
+  let items = [];
+  let pageCursors = [null];
+  let nextAfter = null;
+  let pending = null;
+  let needsRefresh = false;
+  let revokeButtons = [];
+  let selectedGrant = null;
+  let selectedButton = null;
+
+  function targetLabel(row) {
+    return row.seller_id === null ? "Рынок #" + row.market_id : "Продавец #" + row.seller_id;
+  }
+
+  function updateTargetLabel() {
+    element("target-id-label").textContent = target.value === "market" ? "ID рынка" : "ID продавца";
+  }
+
+  function renderControls() {
+    const canUse = role !== null;
+    const locked = Boolean(pending) || needsRefresh || Boolean(selectedGrant);
+    const global = role === "global";
+    form.hidden = !canUse;
+    element("list").hidden = !canUse;
+    element("target-type").hidden = !global;
+    element("market-option").hidden = !global;
+    element("market-option").disabled = !global;
+    updateTargetLabel();
+
+    element("session-role").textContent = global ? "Администратор GreenMarket"
+      : canUse ? "Администратор рынка" : "";
+    element("grant-fields").disabled = locked;
+    element("issue").disabled = locked;
+    reload.disabled = !sessionId || Boolean(pending);
+    sessionForm.hidden = !hasAppsmith || Boolean(sessionId);
+    element("session-login").disabled = sessionChangeTimer !== null;
+    sessionLogout.hidden = !sessionId;
+    sessionLogout.disabled = sessionChangeTimer !== null;
+    more.disabled = locked || nextAfter === null;
+    previous.disabled = locked || pageCursors.length === 1;
+    revokeButtons.forEach((button) => { button.disabled = locked; });
+    element("confirmation").hidden = !selectedGrant;
+    element("progress").textContent = pending
+      ? (pending.kind === "load" ? "Загружаем привязки…" : "Ждём ответ GreenMarket…")
+      : (sessionId ? "" : "Откройте персональную сессию администратора GreenMarket.");
+  }
+
+  function renderList() {
+    const rows = element("grant-rows");
+    revokeButtons = [];
+    rows.replaceChildren();
+    for (const grant of items) {
+      const row = document.createElement("tr");
+      for (const [value, className] of [
+        [grant.grant_id, "number"],
+        [grant.telegram_user_id, "number"],
+        [grant.username ? "@" + grant.username : "Без подписи", ""],
+        [targetLabel(grant), ""],
+        [grant.active ? "Действует" : "Отозвана", grant.active ? "active" : "revoked"],
+      ]) {
+        const cell = document.createElement("td");
+        cell.textContent = String(value);
+        cell.className = className;
+        row.append(cell);
+      }
+      const action = document.createElement("td");
+      if (grant.active) {
+        const button = document.createElement("button");
+        button.type = "button";
+        button.className = "danger";
+        button.textContent = "Отозвать";
+        button.setAttribute("aria-label", "Отозвать привязку #" + grant.grant_id);
+        button.addEventListener("click", () => selectGrant(grant, button));
+        revokeButtons.push(button);
+        action.append(button);
+      }
+      row.append(action);
+      rows.append(row);
+    }
+    element("shown").textContent = items.length ? "Показано " + items.length : "";
+    element("empty").hidden = items.length > 0;
+    element("table-scroll").hidden = items.length === 0;
+    element("list-footer").hidden = nextAfter === null && pageCursors.length === 1;
+  }
+
+  function selectGrant(grant, button = null) {
+    const lastButton = selectedButton;
+    selectedGrant = grant;
+    selectedButton = button;
+    if (grant) {
+      element("confirm-text").textContent = "Отозвать привязку #" + grant.grant_id +
+        " для Telegram ID " + grant.telegram_user_id + " (" + targetLabel(grant) + ")?";
+    }
+    renderControls();
+    if (grant) element("confirm-revoke").focus();
+    else lastButton?.focus();
+  }
+
+  function send(kind, values = {}) {
+    if (!sessionId || pending) return;
+    error.textContent = "";
+    if (kind !== "load") notice.textContent = "";
+    const id = crypto.getRandomValues(new Uint32Array(4)).join("-");
+    pending = { id, kind, sent: false, ...values };
+    pending.timer = setTimeout(() => {
+      const { sent } = pending;
+      pending = null;
+      if (sent && kind !== "load") needsRefresh = true;
+      error.textContent = sent && kind !== "load"
+        ? "Ответ о записи не получен. Обновите список, чтобы проверить результат."
+        : "Ответ не получен. Повторите запрос.";
+      renderControls();
+    }, 35000);
+    renderControls();
+    appsmith.updateModel({ accessRequest: { id, kind, sessionId, ...values } });
+  }
+
+  function receive(reply) {
+    const { kind, afterId } = pending;
+    clearTimeout(pending.timer);
+    pending = null;
+
+    if (!reply.ok) {
+      if (reply.status === 401 || reply.code === "PRILAVOK_DISABLED" ||
+          (kind === "load" && reply.status === 403)) {
+        role = null;
+        items = [];
+        pageCursors = [null];
+        nextAfter = null;
+        renderList();
+      }
+      if (kind !== "load" && reply.status === null) needsRefresh = true;
+      const prefix = kind === "load" && needsRefresh && notice.textContent
+        ? "Запись подтверждена. Список пока не обновился. "
+        : "";
+      error.textContent = prefix + reply.message;
+    } else if (kind === "load") {
+      const scopeChanged = role !== reply.role;
+      role = reply.role;
+      if (role === "market" && target.value === "market") {
+        target.value = "seller";
+        element("target-id").value = "";
+        notice.textContent = "Роль изменилась. Укажите ID продавца.";
+      }
+      if (afterId !== null && scopeChanged) {
+        items = [];
+        pageCursors = [null];
+        nextAfter = null;
+        renderList();
+        send("load", { afterId: null });
+        return;
+      }
+      if (afterId === null) pageCursors = [null];
+      else if (afterId === pageCursors.at(-2)) pageCursors.pop();
+      else pageCursors.push(afterId);
+      items = reply.items;
+      nextAfter = reply.nextAfter;
+      needsRefresh = false;
+      renderList();
+    } else {
+      if (kind === "grant") form.reset();
+      notice.textContent = "Привязка #" + reply.grantId + (kind === "grant" ? " действует." : " отозвана.");
+      needsRefresh = true;
+      send("load", { afterId: null });
+      return;
+    }
+    renderControls();
+  }
+
+  function sync(model) {
+    const currentSession = model?.sessionId || null;
+    if (sessionId !== currentSession) {
+      clearTimeout(sessionChangeTimer);
+      sessionChangeTimer = null;
+      if (pending) clearTimeout(pending.timer);
+      pending = null;
+      sessionId = currentSession;
+      role = null;
+      items = [];
+      pageCursors = [null];
+      nextAfter = null;
+      needsRefresh = false;
+      selectedGrant = null;
+      selectedButton = null;
+      error.textContent = "";
+      notice.textContent = "";
+      form.reset();
+      renderList();
+      renderControls();
+      if (sessionId) send("load", { afterId: null });
+      else if (model?.accessRequest) appsmith.updateModel({ accessRequest: null });
+      return;
+    }
+
+    if (!pending) return;
+    if (model.reply?.sessionId === sessionId && model.reply.id === pending.id) {
+      receive(model.reply);
+    } else if (!pending.sent && model.accessRequest?.id === pending.id) {
+      // Appsmith must have received the model before its event handler reads it.
+      pending.sent = true;
+      appsmith.triggerEvent("onAccessRequest");
+    }
+  }
+
+  function changeSession(accessToken) {
+    if (!hasAppsmith || sessionChangeTimer !== null) return;
+    error.textContent = "";
+    sessionChangeTimer = setTimeout(() => {
+      sessionChangeTimer = null;
+      error.textContent = "Не удалось изменить сессию. Повторите действие.";
+      renderControls();
+    }, 5000);
+    renderControls();
+    appsmith.triggerEvent("onSessionChange", { prilavokSessionToken: accessToken });
+  }
+
+  sessionForm.addEventListener("submit", (event) => {
+    event.preventDefault();
+    const token = sessionToken.value.trim();
+    sessionToken.value = "";
+    if (token) changeSession(token);
+  });
+  sessionLogout.addEventListener("click", () => changeSession(null));
+  target.addEventListener("change", updateTargetLabel);
+  form.addEventListener("submit", (event) => {
+    event.preventDefault();
+    if (needsRefresh || pending || selectedGrant || !role || (target.value === "market" && role !== "global")) return;
+    send("grant", {
+      input: {
+        telegramId: element("telegram-id").value,
+        username: element("username").value,
+        target: target.value,
+        targetId: element("target-id").value,
+      },
+    });
+  });
+  reload.addEventListener("click", () => {
+    selectGrant(null);
+    send("load", { afterId: null });
+  });
+  more.addEventListener("click", () => { if (nextAfter !== null) send("load", { afterId: nextAfter }); });
+  previous.addEventListener("click", () => {
+    if (pageCursors.length > 1) send("load", { afterId: pageCursors.at(-2) });
+  });
+  element("cancel-revoke").addEventListener("click", () => selectGrant(null));
+  element("confirm-revoke").addEventListener("click", () => {
+    if (!selectedGrant) return;
+    const grantId = selectedGrant.grant_id;
+    selectGrant(null);
+    send("revoke", { grantId });
+  });
+
+  if (!hasAppsmith) {
+    renderControls();
+  } else {
+    appsmith.onReady(() => {
+      appsmith.onModelChange(sync);
+      sync(appsmith.model);
+    });
+  }
+})();
+</script>
