@@ -1,0 +1,348 @@
+{
+  "version": "1.0.0",
+  "markets": [
+    {
+      "market_id": 10,
+      "name": "Рынок A",
+      "currency": "MAD"
+    },
+    {
+      "market_id": 20,
+      "name": "Рынок B",
+      "currency": "MAD"
+    }
+  ],
+  "sellers": [
+    {
+      "seller_id": 101,
+      "name": "Продавец A1",
+      "market_id": 10
+    },
+    {
+      "seller_id": 102,
+      "name": "Продавец A2",
+      "market_id": 10
+    },
+    {
+      "seller_id": 103,
+      "name": "Продавец B1",
+      "market_id": 20
+    }
+  ],
+  "products": [
+    {
+      "product_id": 42,
+      "name": "Томаты",
+      "product_group_id": 5,
+      "product_group_name": "Овощи"
+    }
+  ],
+  "actors": {
+    "seller_a1": {
+      "telegram_user_id": 900001,
+      "seller_id": 101
+    },
+    "operator_a": {
+      "telegram_user_id": 900002,
+      "market_ids": [
+        10
+      ]
+    },
+    "operator_b": {
+      "telegram_user_id": 900003,
+      "market_ids": [
+        20
+      ]
+    },
+    "unlinked": {
+      "telegram_user_id": 900004
+    },
+    "seller_a1_second": {
+      "telegram_user_id": 900005,
+      "seller_id": 101
+    },
+    "operator_ab": {
+      "telegram_user_id": 900006,
+      "market_ids": [
+        10,
+        20
+      ]
+    },
+    "admin_gm": {
+      "admin_id": 801,
+      "role": "gm_admin"
+    },
+    "admin_a": {
+      "admin_id": 802,
+      "role": "market_admin",
+      "market_ids": [
+        10
+      ]
+    },
+    "admin_b": {
+      "admin_id": 803,
+      "role": "market_admin",
+      "market_ids": [
+        20
+      ]
+    }
+  },
+  "gm_success": {
+    "seller_id": 101,
+    "first_status": 201,
+    "replay_status": 200,
+    "manifest": {
+      "submission_id": "4150193a-a9c2-4aa3-8717-7ce579a42e12",
+      "items": [
+        {
+          "draft_item_id": "p_fixture_1",
+          "name": "Томаты",
+          "product_id": 42,
+          "price": "12.5",
+          "currency": "MAD",
+          "unit": "кг",
+          "photo_field": "photo_1"
+        },
+        {
+          "draft_item_id": "p_fixture_2",
+          "name": "Мята с рынка",
+          "price": null,
+          "stock": "0",
+          "photo_field": "photo_2"
+        }
+      ]
+    },
+    "photos": {
+      "photo_1": {
+        "filename": "photo-1.png",
+        "content_type": "image/png",
+        "sha256": "7f3775eba1299f36332e51590e69166d3732fe74d789fbb3dd96890bdd42f773"
+      },
+      "photo_2": {
+        "filename": "photo-2.png",
+        "content_type": "image/png",
+        "sha256": "8398e39a1b8f7f08de5eabe03621dd22a3b0c2cba47d519076640e4a686e7fa0"
+      }
+    },
+    "expected_fingerprint": "7ec5e18514cf33d4da580ed0301e2853f4bd4177aaa1c80ea54f3c5c60cfea4a",
+    "response": {
+      "submission_id": "4150193a-a9c2-4aa3-8717-7ce579a42e12",
+      "items": [
+        {
+          "draft_item_id": "p_fixture_1",
+          "offer_id": 501
+        },
+        {
+          "draft_item_id": "p_fixture_2",
+          "offer_id": 502
+        }
+      ]
+    },
+    "expected_offers_without_signed_urls": [
+      {
+        "offer_id": 501,
+        "product_id": 42,
+        "name": "Томаты",
+        "price": "12.50",
+        "currency": "MAD",
+        "stock": null,
+        "unit": "кг",
+        "variety": null,
+        "category_label": null
+      },
+      {
+        "offer_id": 502,
+        "product_id": null,
+        "name": "Мята с рынка",
+        "price": null,
+        "currency": null,
+        "stock": "0.000",
+        "unit": null,
+        "variety": null,
+        "category_label": null
+      }
+    ]
+  },
+  "gm_rejected": {
+    "seller_id": 101,
+    "status": 422,
+    "manifest": {
+      "submission_id": "c0d45ae6-65a0-4bdb-ae22-7ff340fc82e4",
+      "items": [
+        {
+          "draft_item_id": "p_fixture_1",
+          "name": "Томаты",
+          "product_id": 42,
+          "price": "12.5",
+          "currency": "MAD",
+          "unit": "кг",
+          "photo_field": "photo_1"
+        },
+        {
+          "draft_item_id": "p_fixture_2",
+          "name": "Мята с рынка",
+          "price": null,
+          "stock": "0",
+          "photo_field": "photo_2"
+        }
+      ]
+    },
+    "response": {
+      "error": {
+        "code": "VALIDATION_ERROR",
+        "message": "Исправьте поля черновика",
+        "items": [
+          {
+            "draft_item_id": "p_fixture_1",
+            "field": "product_id",
+            "code": "PRODUCT_UNAVAILABLE"
+          }
+        ]
+      }
+    },
+    "precondition": {
+      "inactive_product_id": 42,
+      "apply_after_bot_pending": true
+    }
+  },
+  "bot_pending": {
+    "status": "pending",
+    "submission_id": "4150193a-a9c2-4aa3-8717-7ce579a42e12",
+    "version": 3,
+    "retry_automatic": true,
+    "next_retry_at": "2026-12-05T12:00:05Z",
+    "reason": null
+  },
+  "bot_sent": {
+    "status": "sent",
+    "version": 3,
+    "submission_id": "4150193a-a9c2-4aa3-8717-7ce579a42e12",
+    "items": [
+      {
+        "draft_item_id": "p_fixture_1",
+        "offer_id": 501
+      },
+      {
+        "draft_item_id": "p_fixture_2",
+        "offer_id": 502
+      }
+    ]
+  },
+  "bot_rejected": {
+    "status": "rejected",
+    "submission_id": "c0d45ae6-65a0-4bdb-ae22-7ff340fc82e4",
+    "version": 4,
+    "error": {
+      "code": "VALIDATION_ERROR",
+      "message": "Исправьте поля черновика",
+      "items": [
+        {
+          "draft_item_id": "p_fixture_1",
+          "field": "product_id",
+          "code": "PRODUCT_UNAVAILABLE"
+        }
+      ]
+    }
+  },
+  "access_cases": {
+    "initial_visible_sellers": {
+      "seller_a1": [
+        101
+      ],
+      "seller_a1_second": [
+        101
+      ],
+      "operator_a": [
+        101,
+        102
+      ],
+      "operator_b": [
+        103
+      ],
+      "operator_ab": [
+        101,
+        102,
+        103
+      ],
+      "unlinked": []
+    },
+    "admin_cases": [
+      {
+        "actor": "admin_a",
+        "action": "grant_seller",
+        "target_id": 101,
+        "http": 201,
+        "target_telegram_actor": "unlinked"
+      },
+      {
+        "actor": "admin_a",
+        "action": "grant_seller",
+        "target_id": 103,
+        "http": 403,
+        "target_telegram_actor": "unlinked"
+      },
+      {
+        "actor": "admin_a",
+        "action": "grant_operator",
+        "target_id": 10,
+        "http": 403,
+        "target_telegram_actor": "unlinked"
+      },
+      {
+        "actor": "admin_a",
+        "action": "change_seller_market",
+        "target_id": 101,
+        "http": 403
+      },
+      {
+        "actor": "admin_gm",
+        "action": "grant_operator",
+        "target_id": 20,
+        "http": 201,
+        "target_telegram_actor": "unlinked"
+      },
+      {
+        "actor": "operator_a",
+        "action": "grant_seller",
+        "target_id": 101,
+        "http": 401,
+        "target_telegram_actor": "unlinked"
+      }
+    ],
+    "profile_edit_without_authorization_change": {
+      "seller_id": 101,
+      "new_profile_market_id": 20,
+      "operator_a_http": 200,
+      "operator_b_http": 403
+    },
+    "confirmed_move": {
+      "seller_id": 101,
+      "previous_market_id": 10,
+      "market_id": 20,
+      "expected_catalog": {
+        "seller_a1_http": 200,
+        "operator_a_http": 403,
+        "operator_b_http": 200,
+        "same_offer_ids": [
+          501,
+          502
+        ]
+      },
+      "expected_seller_grant_revoke": {
+        "admin_a_http": 403,
+        "admin_b_http": 204
+      }
+    },
+    "revocation": {
+      "target_actor": "seller_a1_second",
+      "catalog_http": 403,
+      "seller_a1_catalog_http": 200
+    },
+    "deactivation": {
+      "seller_id": 101,
+      "seller_a1_catalog_http": 403,
+      "operator_a_catalog_http": 403
+    },
+    "run_cases_independently": true
+  }
+}
