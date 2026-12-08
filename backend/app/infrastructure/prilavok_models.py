@@ -1,10 +1,10 @@
-"""Database-first mappings for the isolated catalog in migration 023."""
+"""Database-first mappings for the isolated Prilavok catalog."""
 
 from datetime import datetime
 from decimal import Decimal
 
-from sqlalchemy import ForeignKeyConstraint, Numeric, String, text
-from sqlalchemy.dialects.mysql import BIGINT, CHAR, DATETIME, ENUM, VARCHAR
+from sqlalchemy import JSON, ForeignKeyConstraint, Numeric, String, text
+from sqlalchemy.dialects.mysql import BIGINT, CHAR, DATETIME, ENUM, INTEGER, VARCHAR
 from sqlalchemy.orm import Mapped, mapped_column
 
 from app.infrastructure.database import Base
@@ -49,3 +49,33 @@ class PrilavokOffer(Base):
     variety: Mapped[str | None] = mapped_column(String(200))
     category_label: Mapped[str | None] = mapped_column(String(200))
     photo_key: Mapped[str | None] = mapped_column(String(500))
+    version: Mapped[int] = mapped_column(INTEGER(unsigned=True), server_default="1")
+    availability_status: Mapped[str | None] = mapped_column(ENUM("AVAILABLE", "OUT_OF_STOCK", "TEMPORARILY_UNAVAILABLE"))
+    stock_unit: Mapped[str | None] = mapped_column(ENUM("kg", "g", "pcs", "pack"))
+    edited_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    archived_at: Mapped[datetime | None] = mapped_column(DATETIME(fsp=6))
+    # NULL projects an existing single photo. An empty array records an empty edited gallery.
+    gallery: Mapped[list[dict] | None] = mapped_column(JSON(none_as_null=True))
+
+
+class PrilavokCatalogState(Base):
+    # Access code writes the participation columns directly.
+    __tablename__ = "PrilavokSellerMarket"
+
+    seller_id: Mapped[int] = mapped_column(BIGINT(unsigned=True), primary_key=True)
+    catalog_status: Mapped[str] = mapped_column(ENUM("ACTIVE", "PAUSED", "ARCHIVED"), server_default="ACTIVE")
+    catalog_version: Mapped[int] = mapped_column(INTEGER(unsigned=True), server_default="1")
+
+
+class PrilavokCatalogOperation(Base):
+    __tablename__ = "PrilavokCatalogOperation"
+
+    id: Mapped[int] = mapped_column(BIGINT(unsigned=True), primary_key=True, autoincrement=True)
+    seller_id: Mapped[int] = mapped_column(BIGINT(unsigned=True))
+    offer_id: Mapped[int | None] = mapped_column(BIGINT(unsigned=True))
+    idempotency_key: Mapped[str] = mapped_column(VARCHAR(128, charset="ascii", collation="ascii_bin"))
+    fingerprint: Mapped[str] = mapped_column(CHAR(64, charset="ascii", collation="ascii_bin"))
+    actor_id: Mapped[int] = mapped_column(BIGINT(unsigned=True))
+    recorded_at: Mapped[datetime] = mapped_column(DATETIME(fsp=6))
+    product_name_snapshot: Mapped[str | None] = mapped_column(String(200))
+    events: Mapped[list[dict]] = mapped_column(JSON)

@@ -4,11 +4,16 @@ from dataclasses import asdict, dataclass
 from datetime import UTC, datetime
 from decimal import Decimal
 
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.infrastructure.models import Product, ProductGroup
-from app.infrastructure.prilavok_models import PrilavokOffer, PrilavokSubmission
+from app.infrastructure.prilavok_models import (
+    PrilavokCatalogOperation,
+    PrilavokCatalogState,
+    PrilavokOffer,
+    PrilavokSubmission,
+)
 
 
 @dataclass(frozen=True)
@@ -36,10 +41,61 @@ class PrilavokCatalogRepository:
     def list_offers(
         self, seller_id: int, *, after_id: int | None = None, limit: int = 50
     ) -> list[PrilavokOffer]:
-        offers = select(PrilavokOffer).where(PrilavokOffer.seller_id == seller_id)
-        if after_id is not None:
-            offers = offers.where(PrilavokOffer.offer_id > after_id)
-        return list(self.session.scalars(offers.order_by(PrilavokOffer.offer_id).limit(limit)))
+        page = self._working_offer_page(select(PrilavokOffer), seller_id, after_id, limit)
+        return list(self.session.scalars(page))
+
+    def list_managed_offers(
+        self, seller_id: int, *, after_id: int | None, limit: int,
+    ) -> list[tuple[PrilavokOffer, datetime]]:
+        query = select(PrilavokOffer, PrilavokSubmission.saved_at).join(PrilavokSubmission)
+        page = self._working_offer_page(query, seller_id, after_id, limit)
+        return [(offer, created_at) for offer, created_at in self.session.execute(page)]
+
+    @staticmethod
+    def _working_offer_page(query, seller_id: int, after_id: int | None, limit: int):
+        return (
+            query.where(PrilavokOffer.seller_id == seller_id, PrilavokOffer.archived_at.is_(None),
+                        PrilavokOffer.offer_id > (after_id or 0))
+            .order_by(PrilavokOffer.offer_id).limit(limit)
+        )
+
+    def lock_offer(self, seller_id: int, offer_id: int) -> PrilavokOffer | None:
+        query = (
+            select(PrilavokOffer)
+            .where(PrilavokOffer.seller_id == seller_id, PrilavokOffer.offer_id == offer_id,
+                   PrilavokOffer.archived_at.is_(None))
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
+        )
+        return self.session.scalar(query)
+
+    def offer_created_at(self, offer: PrilavokOffer) -> datetime:
+        return self.session.execute(
+            select(PrilavokSubmission.saved_at).where(PrilavokSubmission.id == offer.submission_id)
+        ).scalar_one()
+
+    def catalog_state(self, seller_id: int, *, lock: bool = False) -> PrilavokCatalogState | None:
+        query = select(PrilavokCatalogState).where(PrilavokCatalogState.seller_id == seller_id)
+        if lock:
+            query = query.with_for_update(nowait=True).execution_options(populate_existing=True)
+        return self.session.scalar(query)
+
+    def get_operation(self, seller_id: int, key: str) -> PrilavokCatalogOperation | None:
+        # Call after locking the seller's participation row in a fresh
+        # transaction. A gap lock here would block inserts for other sellers.
+        statement = select(PrilavokCatalogOperation).where(
+            PrilavokCatalogOperation.seller_id == seller_id,
+            PrilavokCatalogOperation.idempotency_key == key,
+        )
+        return self.session.scalar(statement)
+
+    def list_operations(self, seller_id: int, offer_id: int | None) -> list[PrilavokCatalogOperation]:
+        statement = select(PrilavokCatalogOperation).where(
+            PrilavokCatalogOperation.seller_id == seller_id, func.json_length(PrilavokCatalogOperation.events) > 0,
+        )
+        if offer_id is not None:
+            statement = statement.where(PrilavokCatalogOperation.offer_id == offer_id)
+        return list(self.session.scalars(statement.order_by(PrilavokCatalogOperation.id.desc()).limit(100)))
 
     def suggest_products(self, search: str, limit: int) -> list[tuple[Product, ProductGroup]]:
         name = Product.name.collate("utf8mb4_0900_ai_ci")

@@ -59,6 +59,7 @@ _VISIBLE_SELLERS = """
         SELECT 1 FROM PrilavokGrant g
         WHERE g.telegram_user_id = :telegram_user_id AND g.revoked_at IS NULL
           AND (g.seller_id = s.id OR (m.is_active = TRUE AND g.market_id = p.market_id))
+        {grant_lock}
     )
 """
 
@@ -84,13 +85,19 @@ class PrilavokAccess:
         self.session = session
 
     def list_sellers(self, telegram_user_id: int, *, after_id: int, limit: int) -> list[PrilavokSeller]:
-        rows = self.session.execute(text(_VISIBLE_SELLERS + """
+        rows = self.session.execute(text(_VISIBLE_SELLERS.format(grant_lock="") + """
             AND s.id > :after_id ORDER BY s.id LIMIT :limit
         """), {"telegram_user_id": telegram_user_id, "after_id": after_id, "limit": limit}).mappings()
         return [PrilavokSeller(**row) for row in rows]
 
-    def require_seller(self, telegram_user_id: int, seller_id: int) -> PrilavokSeller:
-        row = self.session.execute(text(_VISIBLE_SELLERS + " AND s.id = :seller_id"), {
+    def require_seller(self, telegram_user_id: int, seller_id: int, *, lock: bool = False) -> PrilavokSeller:
+        # A locking clause on the outer query alone does not lock a grant
+        # read by the subquery. Use both after external I/O, just before commit.
+        statement = _VISIBLE_SELLERS.format(grant_lock="FOR SHARE NOWAIT" if lock else "")
+        statement += " AND s.id = :seller_id"
+        if lock:
+            statement += " FOR SHARE OF s, p, m NOWAIT"
+        row = self.session.execute(text(statement), {
             "telegram_user_id": telegram_user_id, "seller_id": seller_id,
         }).mappings().one_or_none()
         if row is None:

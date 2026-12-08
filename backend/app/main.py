@@ -16,6 +16,7 @@ from app.api.v1.catalog import router as catalog_router
 from app.api.v1.photos import router as photos_router
 from app.api.v1.prilavok_access import router as prilavok_access_router
 from app.api.v1.prilavok_catalog import router as prilavok_catalog_router
+from app.api.v1.prilavok_manage import router as prilavok_manage_router
 from app.api.v1.publications import router as publications_router
 from app.api.v1.schemas import error_response
 from app.api.v1.seller import router as seller_router
@@ -53,6 +54,7 @@ app.include_router(admin_moderation_router)
 app.include_router(admin_profile_router)
 app.include_router(prilavok_access_router)
 app.include_router(prilavok_catalog_router)
+app.include_router(prilavok_manage_router)
 app.include_router(admin_prilavok_router)
 
 
