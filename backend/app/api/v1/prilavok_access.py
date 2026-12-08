@@ -95,6 +95,7 @@ class SellerItem(BaseModel):
     market_id: int | None
     market_name: str | None
     currency: PrilavokCurrency | None
+    market_address: str | None = None
 
 
 class SellerPage(BaseModel):
@@ -102,18 +103,22 @@ class SellerPage(BaseModel):
     next_after: int | None
 
 
-@router.get("/sellers", response_model=SellerPage)
+@router.get("/sellers", response_model=SellerPage, response_model_exclude_unset=True)
 def list_sellers(
     telegram_user_id: PrilavokActor,
     session: Annotated[Session, Depends(get_session)],
     limit: PageLimit = 50,
     after_id: Cursor | None = None,
+    include_market_address: bool = False,
 ) -> SellerPage:
     rows = PrilavokAccess(session).list_sellers(telegram_user_id, after_id=after_id or 0, limit=limit + 1)
+    items = []
+    for row in rows[:limit]:
+        fields = asdict(row)
+        if not include_market_address:
+            fields.pop("market_address", None)
+        items.append(SellerItem(**fields, currency=settings.prilavok_market_currencies.get(row.market_id)))
     return SellerPage(
-        items=[
-            SellerItem(**asdict(row), currency=settings.prilavok_market_currencies.get(row.market_id))
-            for row in rows[:limit]
-        ],
+        items=items,
         next_after=rows[limit - 1].seller_id if len(rows) > limit else None,
     )

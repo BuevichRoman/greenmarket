@@ -35,6 +35,7 @@ class PrilavokSeller:
     name: str
     market_id: int | None
     market_name: str | None
+    market_address: str | None = None
 
 
 @dataclass(frozen=True)
@@ -50,7 +51,7 @@ class PrilavokGrant:
 # Both listing and returning a specific seller use the same permission predicate.
 # Direct grants rely on participation. Only operator access depends on an active market.
 _VISIBLE_SELLERS = """
-    SELECT s.id AS seller_id, u.name, p.market_id, m.name AS market_name
+    SELECT s.id AS seller_id, u.name, p.market_id, m.name AS market_name, m.address AS market_address
     FROM PrilavokSellerMarket p
     JOIN Seller s ON s.id = p.seller_id
     JOIN users u ON u.id_user = s.user_id

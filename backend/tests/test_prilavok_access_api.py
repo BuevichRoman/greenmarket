@@ -91,6 +91,24 @@ def test_seller_list_accepts_a_verified_unlinked_actor(client):
     assert response.json() == {"items": [], "next_after": None}
 
 
+def test_seller_list_can_include_market_address_without_changing_the_default(monkeypatch):
+    from dataclasses import make_dataclass
+
+    seller = make_dataclass("SellerLocation", ["seller_id", "name", "market_id", "market_name", "market_address"])(
+        101, "Продавец", 10, "Даниловский рынок", "Москва, Мытная улица, 74",
+    )
+    monkeypatch.setitem(settings.__dict__, "prilavok_enabled", True)
+    monkeypatch.setitem(settings.__dict__, "prilavok_service_token", SecretStr(SERVICE_TOKEN))
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: None)
+    with patch("app.application.prilavok_access.PrilavokAccess.list_sellers", return_value=[seller]), TestClient(app) as api:
+        default = api.get(SELLERS, headers=bot("operator_a"))
+        with_address = api.get(SELLERS, params={"include_market_address": True}, headers=bot("operator_a"))
+
+    assert default.status_code == with_address.status_code == 200
+    assert "market_address" not in default.json()["items"][0]
+    assert with_address.json()["items"][0]["market_address"] == "Москва, Мытная улица, 74"
+
+
 @pytest.fixture
 def pilot(client, committing_session, monkeypatch):
     from app.application.prilavok_access import replace_market_admin_markets
@@ -208,8 +226,11 @@ def test_manage_write_checks_market_operator_scope_and_offer_owner(client, pilot
     assert client.get(f"{SELLERS}/{foreign_seller}/manage", headers=bot("operator_ab")).json()["items"][0]["name"] == "Berries"
 
 
-def test_fixture_areas_union_deduplication_and_cursor(client, pilot):
+def test_fixture_areas_union_deduplication_and_cursor(client, pilot, committing_session):
     markets, sellers, _, gm, *_ = pilot
+    address = "Москва, Мытная улица, 74"
+    committing_session.execute(text("UPDATE Market SET address=:address WHERE id=:market_id"),
+                               {"address": address, "market_id": markets[10]})
     assert grant(client, gm, "operator_ab", seller_id=sellers[101]).status_code == 201
     for actor, expected in ACCESS_CASES["initial_visible_sellers"].items():
         response = client.get(SELLERS, headers=bot(actor))
@@ -226,6 +247,9 @@ def test_fixture_areas_union_deduplication_and_cursor(client, pilot):
     rest = client.get(SELLERS, params={"after_id": page["next_after"]}, headers=bot("operator_ab")).json()
     assert [item["seller_id"] for item in rest["items"]] == [sellers[102], sellers[103]]
     assert rest["next_after"] is None
+    located = client.get(SELLERS, params={"include_market_address": True}, headers=bot("operator_a")).json()
+    assert {row["seller_id"] for row in located["items"]} == {sellers[101], sellers[102]}
+    assert {row["market_address"] for row in located["items"]} == {address}
 
 
 def test_profile_edit_move_and_reset_preserve_seller_catalog(client, pilot, committing_session):
