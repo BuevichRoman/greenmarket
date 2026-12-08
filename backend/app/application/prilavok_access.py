@@ -39,6 +39,13 @@ class PrilavokSeller:
 
 
 @dataclass(frozen=True)
+class PrilavokMarket:
+    market_id: int
+    market_name: str
+    market_address: str
+
+
+@dataclass(frozen=True)
 class PrilavokGrant:
     grant_id: int
     telegram_user_id: int
@@ -84,6 +91,18 @@ _DELEGATED_SELLERS = """
 class PrilavokAccess:
     def __init__(self, session: Session):
         self.session = session
+
+    def list_granted_markets(self, telegram_user_id: int, *, after_id: int, limit: int) -> list[PrilavokMarket]:
+        rows = self.session.execute(text("""
+            SELECT m.id AS market_id, m.name AS market_name, m.address AS market_address
+            FROM Market m
+            WHERE m.is_active = TRUE AND m.id > :after_id AND EXISTS (
+                SELECT 1 FROM PrilavokGrant g
+                WHERE g.telegram_user_id = :telegram_user_id AND g.market_id = m.id AND g.revoked_at IS NULL
+            )
+            ORDER BY m.id LIMIT :limit
+        """), {"telegram_user_id": telegram_user_id, "after_id": after_id, "limit": limit}).mappings()
+        return [PrilavokMarket(**row) for row in rows]
 
     def list_sellers(self, telegram_user_id: int, *, after_id: int, limit: int) -> list[PrilavokSeller]:
         rows = self.session.execute(text(_VISIBLE_SELLERS.format(grant_lock="") + """

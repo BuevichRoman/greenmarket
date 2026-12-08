@@ -15,6 +15,7 @@ from app.application.prilavok_access import (
     MAX_TELEGRAM_ID,
     PrilavokAccess,
     PrilavokAccessError,
+    PrilavokMarket,
     PrilavokSeller,
 )
 from app.core.config import PrilavokCurrency, settings
@@ -101,6 +102,25 @@ class SellerItem(BaseModel):
 class SellerPage(BaseModel):
     items: list[SellerItem]
     next_after: int | None
+
+
+class MarketPage(BaseModel):
+    items: list[PrilavokMarket]
+    next_after: int | None
+
+
+@router.get("/markets", response_model=MarketPage)
+def list_markets(
+    telegram_user_id: PrilavokActor,
+    session: Annotated[Session, Depends(get_session)],
+    limit: PageLimit = 50,
+    after_id: Cursor | None = None,
+) -> MarketPage:
+    rows = PrilavokAccess(session).list_granted_markets(telegram_user_id, after_id=after_id or 0, limit=limit + 1)
+    return MarketPage(
+        items=rows[:limit],
+        next_after=rows[limit - 1].market_id if len(rows) > limit else None,
+    )
 
 
 @router.get("/sellers", response_model=SellerPage, response_model_exclude_unset=True)

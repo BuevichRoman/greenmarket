@@ -19,6 +19,7 @@ from app.main import app
 ADMIN = "/api/v1/admin"
 ACCESS = f"{ADMIN}/prilavok/access"
 SELLERS = "/api/v1/prilavok/sellers"
+MARKETS = "/api/v1/prilavok/markets"
 SERVICE_TOKEN = "test-prilavok-service"
 FIXTURE_PATH = Path(__file__).resolve().parents[2] / "docs/superpowers/fixtures/prilavok-v1/cases.json"
 CASES = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
@@ -156,6 +157,30 @@ def pilot(client, committing_session, monkeypatch):
 
 def read_catalog(client, seller_id, actor):
     return client.get(f"{SELLERS}/{seller_id}/offers", headers=bot(actor))
+
+
+def test_market_list_includes_only_active_market_grants_even_without_sellers(client, pilot, committing_session):
+    market_ids, _, _, gm, _, _, _ = pilot
+    empty = insert(committing_session, "INSERT INTO Market (name, address) VALUES ('Empty', 'Agadir')")
+    inactive = insert(committing_session, "INSERT INTO Market (name, address) VALUES ('Closed', 'Agadir')")
+    empty_grant = grant(client, gm, "operator_a", market_id=empty).json()["grant_id"]
+    assert grant(client, gm, "operator_a", market_id=inactive).status_code == 201
+    committing_session.execute(text("UPDATE Market SET is_active = FALSE WHERE id = :id"), {"id": inactive})
+
+    error_is(client.get(MARKETS), 401, "UNAUTHENTICATED")
+    first = client.get(MARKETS, params={"limit": 1}, headers=bot("operator_a"))
+    assert first.status_code == 200
+    assert [market["market_id"] for market in first.json()["items"]] == [market_ids[10]]
+    second = client.get(MARKETS, params={"after_id": first.json()["next_after"]}, headers=bot("operator_a"))
+    assert second.json() == {
+        "items": [{"market_id": empty, "market_name": "Empty", "market_address": "Agadir"}],
+        "next_after": None,
+    }
+    assert client.get(MARKETS, headers=bot("seller_a1")).json() == {"items": [], "next_after": None}
+    assert revoke(client, gm, empty_grant).status_code == 204
+    current = client.get(MARKETS, headers=bot("operator_a")).json()
+    assert [market["market_id"] for market in current["items"]] == [market_ids[10]]
+    assert len(client.get(SELLERS, headers=bot("operator_a")).json()["items"]) > 0
 
 
 def catalog_offer_ids(client, seller_id, actor):
