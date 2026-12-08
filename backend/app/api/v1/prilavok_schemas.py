@@ -3,7 +3,7 @@ import unicodedata
 from decimal import Decimal
 from typing import Annotated
 
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, StringConstraints, ValidationInfo, field_validator
 from pydantic_core import PydanticCustomError
 
 from app.application.prilavok_access import MAX_ID
@@ -26,13 +26,28 @@ def clean_text(value: str) -> str:
     return normalized
 
 
+def clean_amount(value, *, digits: int, scale: int) -> Decimal | None:
+    if value is None:
+        return None
+    if not isinstance(value, str) or re.fullmatch(rf"[0-9]{{1,{digits}}}(\.[0-9]{{1,{scale}}})?", value) is None:
+        raise PydanticCustomError("invalid_decimal", "Invalid decimal string")
+    return Decimal(value).quantize(Decimal(1).scaleb(-scale))
+
+
+def clean_price(value) -> Decimal | None:
+    return clean_amount(value, digits=10, scale=2)
+
+
+Price = Annotated[Decimal | None, BeforeValidator(clean_price, json_schema_input_type=str | None)]
+
+
 class ManifestItem(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
     draft_item_id: DraftItemId
     name: str = Field(max_length=200)
     product_id: RecordId | None = None
-    price: Decimal | None = None
+    price: Price = None
     currency: PrilavokCurrency | None = Field(default=None, validate_default=True)
     stock: Decimal | None = None
     unit: str | None = Field(default=None, max_length=30)
@@ -54,15 +69,10 @@ class ManifestItem(BaseModel):
     def clean_optional_text(cls, value):
         return (clean_text(value) or None) if isinstance(value, str) else value
 
-    @field_validator("price", "stock", mode="before")
+    @field_validator("stock", mode="before")
     @classmethod
-    def clean_amount(cls, value, info: ValidationInfo):
-        if value is None:
-            return None
-        digits, scale = (10, 2) if info.field_name == "price" else (9, 3)
-        if not isinstance(value, str) or re.fullmatch(rf"[0-9]{{1,{digits}}}(\.[0-9]{{1,{scale}}})?", value) is None:
-            raise PydanticCustomError("invalid_decimal", "Invalid decimal string")
-        return Decimal(value).quantize(Decimal(1).scaleb(-scale))
+    def clean_stock(cls, value):
+        return clean_amount(value, digits=9, scale=3)
 
     @field_validator("currency")
     @classmethod
@@ -97,6 +107,26 @@ class OfferItem(BaseModel):
 class OfferPage(BaseModel):
     items: list[OfferItem]
     next_after: RecordId | None
+
+
+class OfferPricePatch(BaseModel):
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    price: Price
+    currency: PrilavokCurrency | None = None
+
+    @field_validator("currency")
+    @classmethod
+    def check_currency(cls, value, info: ValidationInfo):
+        if "price" in info.data and (info.data["price"] is None) != (value is None):
+            raise ValueError("An explicit currency must match whether the price is known")
+        return value
+
+
+class OfferPrice(BaseModel):
+    offer_id: RecordId
+    price: str | None
+    currency: PrilavokCurrency | None
 
 
 class ProductSuggestion(BaseModel):

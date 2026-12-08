@@ -108,6 +108,93 @@ def test_card_without_price_and_photo_keeps_explicit_zero_stock(client, pilot):
     }], "next_after": None}
 
 
+def test_price_patch_keeps_offer_photo_and_original_submission(client, pilot, storage, monkeypatch):
+    manifest = fixture_manifest(pilot)
+    files = multipart(manifest)
+    saved = client.post(endpoint(pilot, "submissions"), files=files)
+    assert saved.status_code == 201, saved.text
+    result = saved.json()
+    offer_id = result["items"][0]["offer_id"]
+    offers = endpoint(pilot, "offers")
+    route = f"{offers}/{offer_id}/price"
+    monkeypatch.setattr("botocore.auth.get_current_datetime", lambda **kwargs: datetime(2026, 12, 8, tzinfo=UTC))
+    before = client.get(offers).json()
+    assert before["items"][0]["photo_url"]
+    persisted_before = submission_state(pilot, manifest)
+    photos_before = storage.objects.copy()
+
+    for _ in range(2):
+        response = client.patch(route, json={"price": "0"})
+        assert response.status_code == 200, response.text
+        assert response.json() == {"offer_id": offer_id, "price": "0.00", "currency": before["items"][0]["currency"]}
+
+    replay = client.post(endpoint(pilot, "submissions"), files=files)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == result
+    before["items"][0]["price"] = "0.00"
+    assert client.get(offers).json() == before
+    assert submission_state(pilot, manifest) == persisted_before
+    assert storage.objects == photos_before
+    assert storage.put_keys == keys_for(pilot, manifest)
+
+
+def test_price_patch_sets_and_clears_an_unknown_price(client, pilot):
+    manifest = fixture_manifest(pilot)
+    manual = manifest["items"][1]
+    manual.pop("photo_field")
+    manifest["items"] = [manual]
+    saved = client.post(endpoint(pilot, "submissions"), files=multipart(manifest, {}))
+    assert saved.status_code == 201, saved.text
+    offer_id = saved.json()["items"][0]["offer_id"]
+    offers = endpoint(pilot, "offers")
+    route = f"{offers}/{offer_id}/price"
+    assert client.get(offers).json()["items"][0]["price"] is None
+    error_is(client.patch(route, json={"price": "1"}), 422, "VALIDATION_ERROR")
+
+    for _ in range(2):
+        response = client.patch(route, json={"price": "9999999999.99", "currency": "UZS"})
+        assert response.status_code == 200, response.text
+        assert response.json() == {"offer_id": offer_id, "price": "9999999999.99", "currency": "UZS"}
+    error_is(client.patch(route, json={"price": "1", "currency": "EUR"}), 422, "VALIDATION_ERROR")
+    assert client.get(offers).json()["items"][0]["price"] == "9999999999.99"
+
+    for clear in ({"price": None}, {"price": None, "currency": None}):
+        response = client.patch(route, json=clear)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"offer_id": offer_id, "price": None, "currency": None}
+    item = client.get(offers).json()["items"][0]
+    assert (item["price"], item["currency"], item["stock"]) == (None, None, "0.000")
+
+
+@pytest.mark.parametrize("body", [
+    {}, {"price": 1}, {"price": "-0"}, {"price": " 1"}, {"price": "1e2"}, {"price": "1.001"},
+    {"price": "10000000000"}, {"price": "١"}, {"price": True}, {"price": "1", "currency": "ZZZ"},
+    {"price": "1", "currency": None}, {"price": None, "currency": "RUB"},
+    {"price": "1", "stock": "0"}, {"price": "1", "offer_id": 1}, {"price": "1", "photo_url": None},
+])
+def test_price_patch_rejects_invalid_and_unsupported_fields(client, pilot, storage, body):
+    saved = client.post(endpoint(pilot, "submissions"), files=multipart(fixture_manifest(pilot)))
+    assert saved.status_code == 201, saved.text
+    offer_id = saved.json()["items"][0]["offer_id"]
+    offers = endpoint(pilot, "offers")
+    old_price = client.get(offers).json()["items"][0]["price"]
+    error_is(client.patch(f"{offers}/{offer_id}/price", json=body), 422, "VALIDATION_ERROR")
+    assert client.get(offers).json()["items"][0]["price"] == old_price
+
+
+def test_busy_offer_price_returns_temporary_failure_and_can_be_retried(client, pilot, storage):
+    saved = client.post(endpoint(pilot, "submissions"), files=multipart(fixture_manifest(pilot)))
+    assert saved.status_code == 201, saved.text
+    offer_id = saved.json()["items"][0]["offer_id"]
+    route = endpoint(pilot, f"offers/{offer_id}/price")
+    with SessionLocal.begin() as writer:
+        writer.execute(text('SELECT offer_id FROM PrilavokOffer WHERE offer_id = :id FOR UPDATE'), {"id": offer_id})
+        error_is(client.patch(route, json={"price": "12.34"}), 503, "TEMPORARY_FAILURE")
+    response = client.patch(route, json={"price": "12.34"})
+    assert response.status_code == 200, response.text
+    assert response.json()["price"] == "12.34"
+
+
 def test_submission_requires_token_before_receiving_the_body(client):
     def body():
         raise AssertionError("the unauthorized request body was read")

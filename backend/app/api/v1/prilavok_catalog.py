@@ -18,17 +18,19 @@ from starlette.concurrency import run_in_threadpool
 from starlette.datastructures import Headers, UploadFile
 from starlette.requests import ClientDisconnect
 
-from app.api.v1.prilavok_access import Cursor, PageLimit, PrilavokActor, PrilavokRoute, require_prilavok_seller
+from app.api.v1.prilavok_access import Cursor, PageLimit, PrilavokActor, PrilavokRoute, RouteId, require_prilavok_seller
 from app.api.v1.prilavok_schemas import (
     OfferItem,
     OfferPage,
+    OfferPrice,
+    OfferPricePatch,
     ProductSuggestion,
     ProductSuggestions,
     SavedItem,
     SubmissionManifest,
     SubmissionResult,
 )
-from app.application.prilavok_access import PrilavokAccessError, PrilavokSeller
+from app.application.prilavok_access import PrilavokAccessError, PrilavokSeller, not_found
 from app.application.prilavok_submission import (
     PrilavokSubmissionService,
     SubmissionItem,
@@ -76,6 +78,30 @@ def list_offers(
         raise temporary_failure() from exc
     response.headers["Cache-Control"] = "private, no-store"
     return OfferPage(items=items, next_after=rows_on_page[-1].offer_id if len(rows) > limit else None)
+
+
+@router.patch("/offers/{offer_id}/price", response_model=OfferPrice)
+def patch_offer_price(
+    offer_id: RouteId, body: OfferPricePatch, seller: SellerScope, session: Database, response: Response,
+) -> OfferPrice:
+    offer = PrilavokCatalogRepository(session).lock_offer(seller.seller_id, offer_id)
+    if offer is None:
+        raise not_found()
+
+    currency = None
+    if body.price is not None:
+        currency = offer.currency or body.currency
+        if currency is None:
+            raise PrilavokAccessError(422, "VALIDATION_ERROR", "Укажите валюту для ранее неизвестной цены")
+        if body.currency is not None and body.currency != currency:
+            raise PrilavokAccessError(422, "VALIDATION_ERROR", "Валюта должна совпадать с валютой позиции")
+
+    offer.price = body.price
+    offer.currency = currency
+    result = OfferPrice(offer_id=offer_id, price=str(body.price) if body.price is not None else None, currency=currency)
+    session.commit()
+    response.headers["Cache-Control"] = "private, no-store"
+    return result
 
 
 @router.get("/product-suggestions", response_model=ProductSuggestions)

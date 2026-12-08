@@ -41,6 +41,15 @@ class PrilavokCatalogRepository:
             offers = offers.where(PrilavokOffer.offer_id > after_id)
         return list(self.session.scalars(offers.order_by(PrilavokOffer.offer_id).limit(limit)))
 
+    def lock_offer(self, seller_id: int, offer_id: int) -> PrilavokOffer | None:
+        query = (
+            select(PrilavokOffer)
+            .where(PrilavokOffer.seller_id == seller_id, PrilavokOffer.offer_id == offer_id)
+            .with_for_update(nowait=True)
+            .execution_options(populate_existing=True)
+        )
+        return self.session.scalar(query)
+
     def suggest_products(self, search: str, limit: int) -> list[tuple[Product, ProductGroup]]:
         name = Product.name.collate("utf8mb4_0900_ai_ci")
         literal = search.replace("!", "!!").replace("%", "!%").replace("_", "!_")
