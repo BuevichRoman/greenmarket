@@ -75,6 +75,27 @@ def check_budget(deadline: float, *, reserve: float = 0) -> None:
         raise temporary_failure()
 
 
+def ensure_private_photos(
+    storage: PrilavokPhotoStorage, photos: Sequence[tuple[str, SubmissionPhoto]],
+    deadline: float, *, reserve: float = 0,
+) -> None:
+    operation_budget = storage.connect_timeout + storage.read_timeout + reserve
+
+    def matches(entry: tuple[str, SubmissionPhoto]) -> bool:
+        key, photo = entry
+        check_budget(deadline, reserve=operation_budget)
+        return storage.matches(key, content_type=photo.content_type, size=len(photo.data), sha256=photo.sha256)
+
+    # Recheck stable objects in bounded parallel batches so a large retry
+    # reaches missing photos within the request budget.
+    with ThreadPoolExecutor(max_workers=storage.verification_workers) as checks:
+        reusable = list(checks.map(matches, photos))
+    for (key, photo), is_reusable in zip(photos, reusable, strict=True):
+        if not is_reusable:
+            check_budget(deadline, reserve=operation_budget)
+            storage.put(key, photo.data, content_type=photo.content_type, sha256=photo.sha256)
+
+
 def mysql_error(exc: DBAPIError) -> int | None:
     return exc.orig.args[0] if exc.orig.args else None
 
@@ -157,7 +178,11 @@ class PrilavokSubmissionService:
             raise
 
         with self.catalog.short_lock_wait():
+            state = self.catalog.catalog_state(seller_id, lock=True)
+            if state is None:
+                raise temporary_failure()
             offers = self.catalog.save_offers(submission, offers_input)
+            state.catalog_version += 1
             result = SavedSubmission(True, [(offer.draft_item_id, offer.offer_id) for offer in offers])
         check_budget(deadline)
         self.session.commit()
@@ -180,7 +205,6 @@ class PrilavokSubmissionService:
         try:
             check_budget(deadline)
             storage = self.storage()
-            operation_budget = storage.connect_timeout + storage.read_timeout
             offers = []
             photos = []
             for item in items:
@@ -192,19 +216,7 @@ class PrilavokSubmissionService:
                 photos.append((key, photo))
                 offers.append(replace(item.offer, photo_key=key))
 
-            def matches(entry: tuple[str, SubmissionPhoto]) -> bool:
-                key, photo = entry
-                check_budget(deadline, reserve=operation_budget)
-                return storage.matches(key, content_type=photo.content_type, size=len(photo.data), sha256=photo.sha256)
-
-            # A large retry must reach the missing objects without spending its
-            # entire budget rechecking previously uploaded photos in order.
-            with ThreadPoolExecutor(max_workers=storage.verification_workers) as checks:
-                reusable = list(checks.map(matches, photos))
-            for (key, photo), is_reusable in zip(photos, reusable, strict=True):
-                if not is_reusable:
-                    check_budget(deadline, reserve=operation_budget)
-                    storage.put(key, photo.data, content_type=photo.content_type, sha256=photo.sha256)
+            ensure_private_photos(storage, photos, deadline)
             return offers
         except (BotoCoreError, ClientError, ValueError) as exc:
             raise temporary_failure() from exc

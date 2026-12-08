@@ -30,7 +30,8 @@ from app.api.v1.prilavok_schemas import (
     SubmissionManifest,
     SubmissionResult,
 )
-from app.application.prilavok_access import PrilavokAccessError, PrilavokSeller, not_found
+from app.application.prilavok_access import PrilavokAccessError, PrilavokSeller
+from app.application.prilavok_manage import PrilavokCatalogManagement
 from app.application.prilavok_submission import (
     PrilavokSubmissionService,
     SubmissionItem,
@@ -40,6 +41,7 @@ from app.application.prilavok_submission import (
 )
 from app.core.config import settings
 from app.infrastructure.database import SessionLocal, get_session
+from app.infrastructure.prilavok_models import PrilavokOffer
 from app.infrastructure.repositories.prilavok_catalog_repository import PrilavokCatalogRepository, PrilavokOfferInput
 from app.platform.photo_storage import PrilavokPhotoStorage
 from app.platform.photo_upload import PhotoUploadError, read_validated_photo
@@ -59,6 +61,15 @@ def private_photo_storage() -> PrilavokPhotoStorage:
     )
 
 
+def offer_item(row: PrilavokOffer, photo_url: str | None) -> OfferItem:
+    return OfferItem(
+        offer_id=row.offer_id, product_id=row.product_id, name=row.name,
+        price=str(row.price) if row.price is not None else None, currency=row.currency,
+        stock=str(row.stock) if row.stock is not None else None,
+        unit=row.unit, variety=row.variety, category_label=row.category_label, photo_url=photo_url,
+    )
+
+
 @router.get("/offers", response_model=OfferPage)
 def list_offers(
     seller: SellerScope, session: Database, response: Response, limit: PageLimit = 50, after_id: Cursor | None = None,
@@ -67,13 +78,10 @@ def list_offers(
     rows_on_page = rows[:limit]
     try:
         storage = private_photo_storage() if any(row.photo_key for row in rows_on_page) else None
-        items = [OfferItem(
-            offer_id=row.offer_id, product_id=row.product_id, name=row.name,
-            price=str(row.price) if row.price is not None else None, currency=row.currency,
-            stock=str(row.stock) if row.stock is not None else None,
-            unit=row.unit, variety=row.variety, category_label=row.category_label,
-            photo_url=storage.signed_url(row.photo_key) if storage and row.photo_key else None,
-        ) for row in rows_on_page]
+        items = [
+            offer_item(row, storage.signed_url(row.photo_key) if storage and row.photo_key else None)
+            for row in rows_on_page
+        ]
     except (BotoCoreError, ClientError, ValueError) as exc:
         raise temporary_failure() from exc
     response.headers["Cache-Control"] = "private, no-store"
@@ -82,24 +90,13 @@ def list_offers(
 
 @router.patch("/offers/{offer_id}/price", response_model=OfferPrice)
 def patch_offer_price(
-    offer_id: RouteId, body: OfferPricePatch, seller: SellerScope, session: Database, response: Response,
+    offer_id: RouteId, body: OfferPricePatch, seller: SellerScope, actor: PrilavokActor,
+    session: Database, response: Response,
 ) -> OfferPrice:
-    offer = PrilavokCatalogRepository(session).lock_offer(seller.seller_id, offer_id)
-    if offer is None:
-        raise not_found()
-
-    currency = None
-    if body.price is not None:
-        currency = offer.currency or body.currency
-        if currency is None:
-            raise PrilavokAccessError(422, "VALIDATION_ERROR", "Укажите валюту для ранее неизвестной цены")
-        if body.currency is not None and body.currency != currency:
-            raise PrilavokAccessError(422, "VALIDATION_ERROR", "Валюта должна совпадать с валютой позиции")
-
-    offer.price = body.price
-    offer.currency = currency
+    currency = PrilavokCatalogManagement(session, private_photo_storage).set_compatible_price(
+        seller.seller_id, actor, offer_id, body.price, body.currency,
+    )
     result = OfferPrice(offer_id=offer_id, price=str(body.price) if body.price is not None else None, currency=currency)
-    session.commit()
     response.headers["Cache-Control"] = "private, no-store"
     return result
 
@@ -290,14 +287,17 @@ def manifest_errors(data, exc: ValidationError) -> list[dict[str, str]]:
     return errors
 
 
-def validate_parts(parts: dict[str, Part]) -> tuple[SubmissionManifest, list[SubmissionItem]]:
-    manifest_part = parts["manifest"]
-    if manifest_part.content_type != "application/json":
+def read_manifest(part: Part):
+    if part.content_type != "application/json":
         raise PrilavokAccessError(415, "UNSUPPORTED_CONTENT_TYPE", "Ожидается манифест application/json")
     try:
-        data = json.loads(manifest_part.data.decode("utf-8"), object_pairs_hook=unique_keys)
+        return json.loads(part.data.decode("utf-8"), object_pairs_hook=unique_keys)
     except (ValueError, RecursionError) as exc:
         raise invalid_submission() from exc
+
+
+def validate_parts(parts: dict[str, Part]) -> tuple[SubmissionManifest, list[SubmissionItem]]:
+    data = read_manifest(parts["manifest"])
     try:
         manifest = SubmissionManifest.model_validate(data)
     except ValidationError as exc:

@@ -59,7 +59,8 @@ def pilot():
         """, seller=seller, actor=TELEGRAM_ID)
     yield seller, product, group
     with SessionLocal.begin() as session:
-        for table in ("PrilavokOffer", "PrilavokSubmission", "PrilavokGrant", "PrilavokSellerMarket"):
+        for table in ("PrilavokCatalogOperation", "PrilavokOffer", "PrilavokSubmission", "PrilavokGrant",
+                      "PrilavokSellerMarket"):
             session.execute(text(f"DELETE FROM {table} WHERE seller_id = :seller"), {"seller": seller})
         session.execute(text("DELETE FROM Seller WHERE id = :seller"), {"seller": seller})
         session.execute(text("DELETE FROM Administrator WHERE id = :admin"), {"admin": admin})
@@ -756,3 +757,413 @@ def test_pool_timeout_is_a_temporary_failure_in_authentication_and_submission(cl
     monkeypatch.setattr("app.api.v1.prilavok_catalog.SessionLocal", pool_exhausted)
     error_is(client.post(endpoint(pilot, "submissions"), files=files), 503, "TEMPORARY_FAILURE")
     assert submission_state(pilot, manifest) == (None, [])
+
+
+def test_manage_reads_and_edits_existing_offer_with_optimistic_version(client, pilot, storage):
+    files = multipart(fixture_manifest(pilot))
+    submitted = client.post(endpoint(pilot, "submissions"), files=files).json()
+    offer_id, second_offer = [item["offer_id"] for item in submitted["items"]]
+    manage = endpoint(pilot, "manage")
+    page = client.get(manage, params={"limit": 1})
+    assert page.status_code == 200, page.text
+    assert page.headers["cache-control"] == "private, no-store"
+    before = page.json()["items"][0]
+    assert page.json()["next_after"] == offer_id
+    assert client.get(manage, params={"after_id": offer_id}).json()["items"][0]["offer_id"] == second_offer
+    assert before["version"] == 1
+    assert before["photos"][0]["photo_id"] == "legacy"
+    assert before["photo_url"] == before["photos"][0]["url"]
+    assert parse_qs(urlsplit(before["photo_url"]).query)["X-Amz-Expires"] == ["900"]
+    assert before["created_at"] == before["updated_at"]
+
+    route = f"{manage}/offers/{offer_id}"
+    patch = {
+        "expected_version": 1, "idempotency_key": "test_update_offer",
+        "name": "  Яблоки  ", "price": "0", "stock": "0", "stock_unit": "pcs",
+        "availability_status": "OUT_OF_STOCK", "unit": "шт", "variety": "  Голден  ", "category_label": None,
+    }
+    error_is(client.patch(route, json={**patch, "photo_url": "https://example.test/x"}), 422, "VALIDATION_ERROR")
+    error_is(client.patch(route, json={**patch, "price": "0.001"}), 422, "VALIDATION_ERROR")
+    error_is(client.patch(route, json={**patch, "currency": "USD"}), 422, "VALIDATION_ERROR")
+    for equivalent_price in ("0", "0.00"):
+        result = client.patch(route, json={**patch, "price": equivalent_price})
+        assert result.status_code == 200, result.text
+        assert result.json() == {"offer_id": offer_id}
+    error_is(client.patch(route, json={**patch, "name": "Груши"}), 409, "IDEMPOTENCY_CONFLICT")
+    error_is(client.patch(route, json={**patch, "idempotency_key": "stale_update"}), 409, "VERSION_CONFLICT")
+    error_is(client.patch(f"{manage}/offers/9007199254740991", json=patch | {"idempotency_key": "other"}), 404, "NOT_FOUND")
+
+    changed = client.get(manage).json()["items"][0]
+    assert {key: changed[key] for key in ("offer_id", "product_id", "currency", "created_at")} == {
+        key: before[key] for key in ("offer_id", "product_id", "currency", "created_at")
+    }
+    assert urlsplit(changed["photo_url"]).path == urlsplit(before["photo_url"]).path
+    assert {key: changed[key] for key in ("name", "price", "stock", "stock_unit", "availability_status",
+                                        "unit", "variety", "category_label", "version")} == {
+        "name": "Яблоки", "price": "0.00", "stock": "0.000", "stock_unit": "pcs",
+        "availability_status": "OUT_OF_STOCK", "unit": "шт", "variety": "Голден", "category_label": None, "version": 2,
+    }
+    history = client.get(f"{manage}/history", params={"offer_id": offer_id}).json()["items"]
+    assert {entry["event_type"] for entry in history} == {
+        "PRODUCT_UPDATED", "PRICE_CHANGED", "STOCK_CHANGED", "AVAILABILITY_CHANGED",
+    }
+    assert len(history) == 4 and len({entry["event_id"] for entry in history}) == 4
+    assert all(entry["actor_id"] == TELEGRAM_ID and entry["offer_id"] == offer_id for entry in history)
+
+    narrow = client.patch(endpoint(pilot, f"offers/{offer_id}/price"), json={"price": "1.25"})
+    assert narrow.status_code == 200, narrow.text
+    same_narrow = client.patch(endpoint(pilot, f"offers/{offer_id}/price"), json={"price": "1.25"})
+    assert same_narrow.status_code == 200, same_narrow.text
+    assert client.get(manage).json()["items"][0]["version"] == 3
+    error_is(client.patch(route, json={"expected_version": 2, "idempotency_key": "other_price", "price": "2"}), 409,
+             "VERSION_CONFLICT")
+
+    removal = {"expected_version": 3, "idempotency_key": "archive_offer"}
+    for _ in range(2):
+        deleted = client.request("DELETE", route, json=removal)
+        assert deleted.status_code == 200, deleted.text
+        assert deleted.json() == {"offer_id": offer_id}
+    error_is(client.patch(endpoint(pilot, f"offers/{offer_id}/price"), json={"price": "1"}), 404, "NOT_FOUND")
+    for page_url in (manage, endpoint(pilot, "offers")):
+        assert [item["offer_id"] for item in client.get(page_url).json()["items"]] == [second_offer]
+    replay = client.post(endpoint(pilot, "submissions"), files=files)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == submitted
+    assert submission_state(pilot, fixture_manifest(pilot))[1][0].offer_id == offer_id
+    assert len(storage.put_keys) == 2
+
+
+def test_manage_creates_offer_and_controls_private_gallery(client, pilot, storage):
+    manage = endpoint(pilot, "manage")
+    fields = {"idempotency_key": "add_card", "name": "Картофель", "price": None, "stock": "1.200", "stock_unit": "kg"}
+    request_files = multipart(fields, {"photo_1": SUCCESS["photos"]["photo_1"]})
+    created = client.post(f"{manage}/offers", files=request_files)
+    assert created.status_code == 201, created.text
+    offer_id = created.json()["offer_id"]
+    replay = client.post(f"{manage}/offers", files=request_files)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == created.json()
+    error_is(client.post(f"{manage}/offers", files=multipart(fields, {"photo_1": SUCCESS["photos"]["photo_2"]})), 409,
+             "IDEMPOTENCY_CONFLICT")
+
+    offer_path = f"{manage}/offers/{offer_id}"
+    price = {"expected_version": 1, "idempotency_key": "known_price", "price": "10"}
+    error_is(client.patch(offer_path, json=price), 422, "VALIDATION_ERROR")
+    priced = client.patch(offer_path, json={**price, "currency": "UZS"})
+    assert priced.status_code == 200, priced.text
+
+    gallery = f"{offer_path}/photos"
+    upload = multipart({"idempotency_key": "add_photo", "expected_version": 2}, {"photo_1": SUCCESS["photos"]["photo_2"]})
+    bad_upload = dict(upload, photo_1=("broken.png", b"not an image", "image/png"))
+    error_is(client.post(gallery, files=bad_upload), 422, "VALIDATION_ERROR")
+    for _ in range(2):
+        added = client.post(gallery, files=upload)
+        assert added.status_code == 200, added.text
+        assert added.json() == {"offer_id": offer_id}
+
+    def current_card():
+        cards = client.get(manage).json()["items"]
+        assert len(cards) == 1
+        return cards[0]
+
+    card = current_card()
+    assert card["version"] == 3
+    assert card["product_id"] is None
+    assert (card["price"], card["stock"], card["stock_unit"]) == ("10.00", "1.200", "kg")
+    first, second = [photo["photo_id"] for photo in card["photos"]]
+    assert first != second
+    assert card["photo_url"] == card["photos"][0]["url"]
+    for photo in card["photos"]:
+        assert "X-Amz-Signature" in parse_qs(urlsplit(photo["url"]).query)
+
+    order_patch = {"expected_version": 3, "idempotency_key": "reorder", "order": [second, first]}
+    error_is(client.patch(gallery, json={**order_patch, "primary": second}), 422, "VALIDATION_ERROR")
+    error_is(client.patch(gallery, json={**order_patch, "order": [first, first]}), 422, "VALIDATION_ERROR")
+    reordered = client.patch(gallery, json=order_patch)
+    assert reordered.status_code == 200, reordered.text
+    card = current_card()
+    assert [photo["photo_id"] for photo in card["photos"]] == [second, first]
+    assert [photo["sort_order"] for photo in card["photos"]] == [0, 1]
+    assert [photo["is_primary"] for photo in card["photos"]] == [False, True]
+
+    selected = client.patch(gallery, json={"expected_version": 4, "idempotency_key": "new_primary", "primary": second})
+    assert selected.status_code == 200, selected.text
+    card = current_card()
+    assert card["photo_url"] == card["photos"][0]["url"]
+    old_read = client.get(endpoint(pilot, "offers")).json()["items"][0]["photo_url"]
+    assert urlsplit(old_read).path == urlsplit(card["photo_url"]).path
+    removed = client.patch(gallery, json={"expected_version": 5, "idempotency_key": "remove_primary", "remove": second})
+    assert removed.status_code == 200, removed.text
+    photo, = current_card()["photos"]
+    assert (photo["photo_id"], photo["is_primary"]) == (first, True)
+    assert len(storage.put_keys) == len(storage.objects) == 2
+    history = client.get(f"{manage}/history").json()["items"]
+    assert {entry["event_type"] for entry in history} == {"PRODUCT_CREATED", "PRICE_CHANGED", "PRODUCT_UPDATED"}
+    assert "private-pilot" not in json.dumps(history) and "X-Amz-" not in json.dumps(history)
+
+
+def test_manage_status_and_history_require_current_actor_scope(client, pilot):
+    manage = endpoint(pilot, "manage")
+    page = client.get(manage)
+    assert page.status_code == 200, page.text
+    assert (page.json()["status"], page.json()["version"]) == ("ACTIVE", 1)
+    route = f"{manage}/status"
+    pause = {"status": "PAUSED", "expected_version": 1, "idempotency_key": "pause"}
+    for _ in range(2):
+        response = client.patch(route, json=pause)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"ok": True}
+    stale = {"status": "ARCHIVED", "expected_version": 1, "idempotency_key": "archive"}
+    error_is(client.patch(route, json=stale), 409, "VERSION_CONFLICT")
+    archived = client.patch(route, json={**stale, "expected_version": 2})
+    assert archived.status_code == 200, archived.text
+    page = client.get(manage).json()
+    assert (page["status"], page["version"]) == ("ARCHIVED", 3)
+    history = client.get(f"{manage}/history").json()["items"]
+    assert [(entry["event_type"], entry["offer_id"], entry["new_value"]) for entry in history] == [
+        ("CATALOG_STATUS_CHANGED", None, "ARCHIVED"), ("CATALOG_STATUS_CHANGED", None, "PAUSED"),
+    ]
+
+    error_is(client.patch(route, json=pause, headers={"Authorization": "Bearer invalid"}), 401, "UNAUTHENTICATED")
+    error_is(client.get(manage, headers={"X-Prilavok-Telegram-User-Id": "invalid"}), 401, "UNAUTHENTICATED")
+    error_is(client.get(manage, headers={"X-Prilavok-Telegram-User-Id": str(TELEGRAM_ID + 1)}), 403, "ACCESS_DENIED")
+    with SessionLocal.begin() as writer:
+        writer.execute(text("UPDATE PrilavokGrant SET revoked_at = UTC_TIMESTAMP(6) WHERE seller_id = :id"), {
+            "id": pilot[0],
+        })
+    error_is(client.patch(route, json=pause), 403, "ACCESS_DENIED")
+    error_is(client.get(f"{manage}/history"), 403, "ACCESS_DENIED")
+
+
+def test_manage_failed_gallery_batch_keeps_legacy_photo_and_recovers_without_duplicates(client, pilot, storage):
+    saved = client.post(endpoint(pilot, "submissions"), files=multipart(fixture_manifest(pilot)))
+    assert saved.status_code == 201, saved.text
+    offer_id = saved.json()["items"][0]["offer_id"]
+    manage = endpoint(pilot, "manage")
+    route = f"{manage}/offers/{offer_id}/photos"
+    files = multipart({"idempotency_key": "gallery_recover", "expected_version": 1})
+    original_keys = set(storage.objects)
+
+    def fail_last_photo(key):
+        if "/manage-" in key and key.endswith("/photo_2.png"):
+            raise ClientError({"Error": {"Code": "ServiceUnavailable"}}, "PutObject")
+
+    storage.before_put = fail_last_photo
+    error_is(client.post(route, files=files), 503, "TEMPORARY_FAILURE")
+    card = client.get(manage).json()["items"][0]
+    assert card["version"] == 1
+    assert [photo["photo_id"] for photo in card["photos"]] == ["legacy"]
+    assert original_keys < set(storage.objects)
+    assert not client.get(f"{manage}/history", params={"offer_id": offer_id}).json()["items"]
+
+    storage.before_put = lambda key: None
+    for _ in range(2):
+        retried = client.post(route, files=files)
+        assert retried.status_code == 200, retried.text
+        assert retried.json() == {"offer_id": offer_id}
+
+    updated = client.get(manage).json()["items"][0]
+    assert updated["version"] == 2
+    assert [photo["is_primary"] for photo in updated["photos"]] == [True, False, False]
+    assert updated["photos"][0]["photo_id"] == "legacy"
+    assert urlsplit(updated["photo_url"]).path == urlsplit(card["photo_url"]).path
+    assert len(set(storage.objects) - original_keys) == 2
+    assert sum("/manage-" in key and key.endswith("/photo_1.png") for key in storage.put_keys) == 1
+    assert len(client.get(f"{manage}/history", params={"offer_id": offer_id}).json()["items"]) == 1
+
+
+def test_manage_same_key_race_replays_after_catalog_lock(client, pilot, storage):
+    starting_upload = Event()
+    release_upload = Event()
+    route = endpoint(pilot, "manage/offers")
+    files = multipart({"idempotency_key": "same_create", "name": "Яблоки"}, {"photo_1": SUCCESS["photos"]["photo_1"]})
+
+    def hold_upload(_key):
+        starting_upload.set()
+        assert release_upload.wait(5), "the concurrent request did not release the photo upload"
+
+    storage.before_put = hold_upload
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        first = executor.submit(client.post, route, files=files)
+        try:
+            assert starting_upload.wait(5), "the first request never reached photo storage"
+            error_is(client.post(route, files=files), 503, "TEMPORARY_FAILURE")
+        finally:
+            release_upload.set()
+        created = first.result(timeout=5)
+    assert created.status_code == 201, created.text
+
+    replay = client.post(route, files=files)
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == created.json()
+    items = client.get(endpoint(pilot, "manage")).json()["items"]
+    assert [item["offer_id"] for item in items] == [created.json()["offer_id"]]
+    assert len(storage.put_keys) == 1
+
+
+def test_manage_large_gallery_retry_reaches_missing_tail(client, pilot, storage, monkeypatch):
+    route = endpoint(pilot, "manage/offers")
+    photos = {f"photo_{index}": SUCCESS["photos"]["photo_1"] for index in range(1, 51)}
+    files = multipart({"idempotency_key": "large_retry", "name": "Яблоки"}, photos)
+
+    def fail_last_photo(key):
+        if key.endswith("/photo_50.png"):
+            raise ClientError({"Error": {"Code": "ServiceUnavailable"}}, "PutObject")
+
+    storage.before_put = fail_last_photo
+    error_is(client.post(route, files=files), 503, "TEMPORARY_FAILURE")
+    assert len(storage.objects) == 49
+    storage.before_put = lambda key: None
+    get_object = storage.get_object
+
+    def slow_check(**kwargs):
+        sleep(0.10)
+        return get_object(**kwargs)
+
+    monkeypatch.setattr(storage, "get_object", slow_check)
+    monkeypatch.setattr("app.api.v1.prilavok_catalog.PROCESSING_SECONDS", 3.0)
+    monkeypatch.setattr(PrilavokPhotoStorage, "connect_timeout", 0.01)
+    monkeypatch.setattr(PrilavokPhotoStorage, "read_timeout", 0.01)
+    saved = client.post(route, files=files)
+    assert saved.status_code == 201, saved.text
+    card, = client.get(endpoint(pilot, "manage")).json()["items"]
+    assert card["offer_id"] == saved.json()["offer_id"]
+    assert len(card["photos"]) == 50
+    assert len(set(storage.put_keys)) == 50 and len(storage.put_keys) == 51
+
+
+@pytest.mark.parametrize("operation", ["create", "add_photos"])
+@pytest.mark.parametrize("grant_scope", ["direct", "market"])
+def test_manage_rejects_revoke_committed_during_private_upload(client, pilot, storage, operation, grant_scope):
+    seller_id = pilot[0]
+    market_id = None
+    if grant_scope == "market":
+        with SessionLocal.begin() as writer:
+            market_id = insert(writer, "INSERT INTO Market (name, address) VALUES ('PRL race', 'Fixture')")
+            writer.execute(text("UPDATE PrilavokSellerMarket SET market_id = :market WHERE seller_id = :seller"), {
+                "market": market_id, "seller": seller_id,
+            })
+            writer.execute(text("""
+                UPDATE PrilavokGrant SET seller_id = NULL, market_id = :market WHERE seller_id = :seller
+            """), {"market": market_id, "seller": seller_id})
+    try:
+        manage = endpoint(pilot, "manage")
+        if operation == "create":
+            route = f"{manage}/offers"
+            manifest = {"idempotency_key": "revoke_during_upload", "name": "Апельсины"}
+        else:
+            saved = client.post(endpoint(pilot, "submissions"), files=multipart(fixture_manifest(pilot)))
+            assert saved.status_code == 201, saved.text
+            offer_id = saved.json()["items"][0]["offer_id"]
+            route = f"{manage}/offers/{offer_id}/photos"
+            manifest = {"idempotency_key": "revoke_during_upload", "expected_version": 1}
+        before = client.get(manage).json()
+        files = multipart(manifest, {"photo_1": SUCCESS["photos"]["photo_1"]})
+        upload_started = Event()
+        finish_upload = Event()
+
+        def hold_upload(_key):
+            upload_started.set()
+            assert finish_upload.wait(4), "revocation did not finish during photo upload"
+
+        storage.before_put = hold_upload
+        grant_filter = "market_id = :target" if market_id else "seller_id = :target"
+        target = market_id or seller_id
+        with ThreadPoolExecutor(max_workers=1) as executor:
+            pending = executor.submit(client.post, route, files=files)
+            try:
+                assert upload_started.wait(4), "request never reached photo storage"
+                with SessionLocal.begin() as writer:
+                    writer.execute(text(f"""
+                        UPDATE PrilavokGrant SET revoked_at = UTC_TIMESTAMP(6) WHERE {grant_filter}
+                    """), {"target": target})
+            finally:
+                finish_upload.set()
+            error_is(pending.result(timeout=5), 403, "ACCESS_DENIED")
+        error_is(client.post(route, files=files), 403, "ACCESS_DENIED")
+
+        with SessionLocal.begin() as writer:
+            writer.execute(text(f"UPDATE PrilavokGrant SET revoked_at = NULL WHERE {grant_filter}"), {"target": target})
+        after = client.get(manage).json()
+        assert after["version"] == before["version"]
+        assert [(item["offer_id"], item["version"], len(item["photos"])) for item in after["items"]] == [
+            (item["offer_id"], item["version"], len(item["photos"])) for item in before["items"]
+        ]
+        assert client.get(f"{manage}/history").json()["items"] == []
+        storage.before_put = lambda key: None
+        uploaded_keys = storage.put_keys.copy()
+        retry = client.post(route, files=files)
+        assert retry.status_code == (201 if operation == "create" else 200), retry.text
+        assert storage.put_keys == uploaded_keys
+    finally:
+        if market_id:
+            with SessionLocal.begin() as writer:
+                writer.execute(text("""
+                    UPDATE PrilavokGrant SET seller_id = :seller, market_id = NULL WHERE market_id = :market
+                """), {"seller": seller_id, "market": market_id})
+                writer.execute(text("UPDATE PrilavokSellerMarket SET market_id = NULL WHERE seller_id = :seller"), {
+                    "seller": seller_id,
+                })
+                writer.execute(text("DELETE FROM Market WHERE id = :market"), {"market": market_id})
+
+
+def test_manage_busy_grant_returns_retryable_failure_and_leaves_catalog_unchanged(client, pilot, storage):
+    manage = endpoint(pilot, "manage")
+    files = multipart({"idempotency_key": "busy_grant", "name": "Яблоки"}, {"photo_1": SUCCESS["photos"]["photo_1"]})
+    with SessionLocal() as revoker:
+        revoker.execute(text("UPDATE PrilavokGrant SET revoked_at = UTC_TIMESTAMP(6) WHERE seller_id = :seller"), {
+            "seller": pilot[0],
+        })
+        error_is(client.post(f"{manage}/offers", files=files), 503, "TEMPORARY_FAILURE")
+    page = client.get(manage).json()
+    assert (page["version"], page["items"]) == (1, [])
+    assert client.get(f"{manage}/history").json()["items"] == []
+    saved = client.post(f"{manage}/offers", files=files)
+    assert saved.status_code == 201, saved.text
+    assert len(storage.put_keys) == 1
+
+
+def test_manage_distinct_sellers_can_mutate_while_an_upload_is_waiting(client, pilot, storage):
+    with SessionLocal.begin() as writer:
+        user_id = insert(writer, "INSERT INTO users (name) VALUES ('Separate PRL seller')")
+        other_seller_id = insert(writer, "INSERT INTO Seller (user_id) VALUES (:user)", user=user_id)
+        writer.execute(text("""
+            INSERT INTO PrilavokSellerMarket (seller_id, confirmed_by, confirmed_at)
+            SELECT :other_seller, confirmed_by, UTC_TIMESTAMP(6) FROM PrilavokSellerMarket WHERE seller_id = :seller
+        """), {"other_seller": other_seller_id, "seller": pilot[0]})
+        writer.execute(text("INSERT INTO PrilavokGrant (seller_id, telegram_user_id) VALUES (:seller, :actor)"), {
+            "seller": other_seller_id, "actor": TELEGRAM_ID,
+        })
+
+    started = Event()
+    release = Event()
+
+    def hold_upload(_key):
+        started.set()
+        assert release.wait(5), "the separate seller did not complete during the first upload"
+
+    try:
+        storage.before_put = hold_upload
+        files = multipart({"idempotency_key": "separate_scope", "name": "Яблоки"}, {"photo_1": SUCCESS["photos"]["photo_1"]})
+        with ThreadPoolExecutor(max_workers=2) as executor:
+            original = executor.submit(client.post, endpoint(pilot, "manage/offers"), files=files)
+            try:
+                assert started.wait(5), "the first request never reached photo storage"
+                other = executor.submit(
+                    client.patch, endpoint((other_seller_id,), "manage/status"),
+                    json={"status": "PAUSED", "expected_version": 1, "idempotency_key": "separate_scope"},
+                )
+                changed = other.result(timeout=3)
+                assert changed.status_code == 200, changed.text
+            finally:
+                release.set()
+            saved = original.result(timeout=5)
+        assert saved.status_code == 201, saved.text
+        assert client.get(endpoint(pilot, "manage")).json()["status"] == "ACTIVE"
+        assert client.get(endpoint((other_seller_id,), "manage")).json()["status"] == "PAUSED"
+    finally:
+        with SessionLocal.begin() as writer:
+            for table in ("PrilavokCatalogOperation", "PrilavokGrant", "PrilavokSellerMarket"):
+                writer.execute(text(f"DELETE FROM {table} WHERE seller_id = :seller"), {"seller": other_seller_id})
+            writer.execute(text("DELETE FROM Seller WHERE id = :seller"), {"seller": other_seller_id})
+            writer.execute(text("DELETE FROM users WHERE id_user = :user"), {"user": user_id})

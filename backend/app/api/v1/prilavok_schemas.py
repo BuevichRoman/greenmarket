@@ -38,6 +38,18 @@ def clean_price(value) -> Decimal | None:
     return clean_amount(value, digits=10, scale=2)
 
 
+def clean_offer_name(value):
+    if isinstance(value, str):
+        value = clean_text(value)
+    if value is None or value == "":
+        raise PydanticCustomError("required", "Name is required")
+    return value
+
+
+def clean_optional_offer_text(value):
+    return (clean_text(value) or None) if isinstance(value, str) else value
+
+
 Price = Annotated[Decimal | None, BeforeValidator(clean_price, json_schema_input_type=str | None)]
 
 
@@ -58,16 +70,12 @@ class ManifestItem(BaseModel):
     @field_validator("name", mode="before")
     @classmethod
     def clean_name(cls, value):
-        if isinstance(value, str):
-            value = clean_text(value)
-        if value is None or value == "":
-            raise PydanticCustomError("required", "Name is required")
-        return value
+        return clean_offer_name(value)
 
     @field_validator("unit", "variety", "category_label", mode="before")
     @classmethod
     def clean_optional_text(cls, value):
-        return (clean_text(value) or None) if isinstance(value, str) else value
+        return clean_optional_offer_text(value)
 
     @field_validator("stock", mode="before")
     @classmethod

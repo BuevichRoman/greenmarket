@@ -180,6 +180,34 @@ def test_price_patch_uses_seller_and_market_grants_and_hides_other_offers(client
     assert read_catalog(client, theirs, "operator_ab").json()["items"][0]["price"] is None
 
 
+def test_manage_write_checks_market_operator_scope_and_offer_owner(client, pilot, committing_session):
+    _, sellers, _, gm, _, _, grants_by_actor = pilot
+    own_seller, foreign_seller = sellers[101], sellers[103]
+    repo = PrilavokCatalogRepository(committing_session)
+    sample = CASES["gm_success"]
+    ids = []
+    for seller_id in (own_seller, foreign_seller):
+        submission = repo.reserve_submission(
+            seller_id=seller_id, submission_id=sample["manifest"]["submission_id"],
+            telegram_user_id=ACTORS["operator_ab"]["telegram_user_id"], fingerprint=sample["expected_fingerprint"],
+        )
+        offer, = repo.save_offers(submission, [PrilavokOfferInput("scope", "Berries")])
+        ids.append(offer.offer_id)
+    committing_session.commit()
+    own_offer, foreign_offer = ids
+    scoped = f"{SELLERS}/{own_seller}/manage"
+    body = {"name": "Blueberries", "expected_version": 1, "idempotency_key": "scope_op"}
+    error_is(client.patch(f"{scoped}/offers/{own_offer}", json=body, headers=bot("operator_b")), 403, "ACCESS_DENIED")
+    error_is(client.patch(f"{scoped}/offers/{foreign_offer}", json=body, headers=bot("operator_ab")), 404, "NOT_FOUND")
+
+    changed = client.patch(f"{scoped}/offers/{own_offer}", json=body, headers=bot("operator_a"))
+    assert changed.status_code == 200, changed.text
+    assert revoke(client, gm, grants_by_actor["operator_a", 10]).status_code == 204
+    error_is(client.patch(f"{scoped}/offers/{own_offer}", json=body, headers=bot("operator_a")), 403, "ACCESS_DENIED")
+    assert client.get(scoped, headers=bot("seller_a1")).json()["items"][0]["name"] == "Blueberries"
+    assert client.get(f"{SELLERS}/{foreign_seller}/manage", headers=bot("operator_ab")).json()["items"][0]["name"] == "Berries"
+
+
 def test_fixture_areas_union_deduplication_and_cursor(client, pilot):
     markets, sellers, _, gm, *_ = pilot
     assert grant(client, gm, "operator_ab", seller_id=sellers[101]).status_code == 201
