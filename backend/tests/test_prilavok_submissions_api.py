@@ -730,7 +730,8 @@ def test_offer_fk_contention_releases_submission_lock_before_http_deadline(clien
     monkeypatch.setattr(PrilavokPhotoStorage, "connect_timeout", 0.01)
     monkeypatch.setattr(PrilavokPhotoStorage, "read_timeout", 0.01)
     with SessionLocal() as holder:
-        holder.execute(text("SELECT id FROM Seller WHERE id = :id FOR UPDATE"), {"id": pilot[0]})
+        holder.execute(text("SELECT seller_id FROM PrilavokSellerMarket WHERE seller_id = :id FOR UPDATE"),
+                       {"id": pilot[0]})
         started = monotonic()
         failed = client.post(endpoint(pilot, "submissions"), files=files)
         elapsed = monotonic() - started

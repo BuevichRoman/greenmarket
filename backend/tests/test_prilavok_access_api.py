@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -157,6 +158,61 @@ def pilot(client, committing_session, monkeypatch):
 
 def read_catalog(client, seller_id, actor):
     return client.get(f"{SELLERS}/{seller_id}/offers", headers=bot(actor))
+
+
+def test_market_admin_registers_seller_without_platform_account(client, pilot, committing_session):
+    markets, sellers, _, gm, admin_a, admin_b, _ = pilot
+    path = f"{ADMIN}/prilavok/sellers"
+    payload = {
+        "market_id": markets[10],
+        "name": "  Овощная лавка  ",
+        "request_id": "d4c08277-1369-49d5-8338-8f66d576e5dc",
+    }
+
+    listed = client.get(f"{ADMIN}/prilavok/markets", headers=admin_a).json()["items"]
+    assert [market["market_id"] for market in listed] == [markets[10]]
+    error_is(client.post(path, json=payload), 401, "UNAUTHENTICATED")
+    error_is(client.post(path, json=payload, headers=admin_b), 403, "ACCESS_DENIED")
+    error_is(client.post(path, json={**payload, "name": "   "}, headers=admin_a), 422, "VALIDATION_ERROR")
+    count_users = text("SELECT COUNT(*) FROM users")
+    count_sellers = text("SELECT COUNT(*) FROM Seller")
+    before = [committing_session.scalar(query) for query in (count_users, count_sellers)]
+
+    response = client.post(path, json=payload, headers=admin_a)
+    assert response.status_code == 200, response.text
+    seller = response.json()
+    seller_id = seller["seller_id"]
+    assert 2**52 <= seller_id < 2**53
+    assert seller["name"] == "Овощная лавка"
+    assert seller["market_id"] == markets[10]
+    assert client.post(path, json=payload, headers=admin_a).json() == seller
+    error_is(client.post(path, json={**payload, "name": "Другая лавка"}, headers=admin_a), 409, "REQUEST_CONFLICT")
+    assert [committing_session.scalar(query) for query in (count_users, count_sellers)] == before
+
+    visible = client.get(SELLERS, headers=bot("operator_a")).json()["items"]
+    assert [row["seller_id"] for row in visible if row["name"] == seller["name"]] == [seller_id]
+    assert sellers[101] in {row["seller_id"] for row in visible}
+    assert read_catalog(client, seller_id, "operator_a").status_code == 200
+    error_is(read_catalog(client, seller_id, "operator_b"), 403, "ACCESS_DENIED")
+
+    with patch("app.api.v1.prilavok_manage.SessionLocal", return_value=nullcontext(committing_session)):
+        created = client.post(
+            f"{SELLERS}/{seller_id}/manage/offers", headers=bot("operator_a"),
+            files={"manifest": (
+                "manifest.json", json.dumps({"name": "Томаты", "idempotency_key": "new-market-seller"}),
+                "application/json",
+            )},
+        )
+    assert created.status_code == 201, created.text
+    assert [offer["name"] for offer in read_catalog(client, seller_id, "operator_a").json()["items"]] == ["Томаты"]
+    assert grant(client, admin_a, "seller_a1", seller_id=seller_id).status_code == 201
+    assert read_catalog(client, seller_id, "seller_a1").status_code == 200
+    error_is(grant(client, admin_b, "unlinked", seller_id=seller_id), 403, "ACCESS_DENIED")
+
+    committing_session.execute(text("UPDATE Market SET is_active = FALSE WHERE id = :id"), {"id": markets[10]})
+    error_is(client.post(path, json={**payload, "request_id": "62d5c781-334e-44a7-ae52-41663b66417a"},
+                         headers=gm), 403, "ACCESS_DENIED")
+    error_is(read_catalog(client, seller_id, "operator_a"), 403, "ACCESS_DENIED")
 
 
 def test_market_list_includes_only_active_market_grants_even_without_sellers(client, pilot, committing_session):

@@ -1,13 +1,16 @@
 from typing import Annotated
 
 from fastapi import APIRouter, Depends, Query, Response
-from pydantic import BaseModel, ConfigDict, Field, StringConstraints, model_validator
+from pydantic import UUID4, BaseModel, ConfigDict, Field, StringConstraints, model_validator
 from sqlalchemy.orm import Session
 
 from app.admin.admin_access import AdminAccess
 from app.api.v1.admin import get_admin_identity
 from app.api.v1.prilavok_access import Cursor, PageLimit, PrilavokRoute, RouteId, unauthenticated
-from app.application.prilavok_access import MAX_ID, MAX_TELEGRAM_ID, PrilavokAccess, PrilavokAccessError, PrilavokGrant
+from app.application.prilavok_access import (
+    MAX_ID, MAX_TELEGRAM_ID, PrilavokAccess, PrilavokAccessError,
+    PrilavokGrant, PrilavokMarket, PrilavokSeller,
+)
 from app.infrastructure.database import get_session
 
 router = APIRouter(prefix="/api/v1/admin/prilavok", tags=["prilavok-admin"], route_class=PrilavokRoute)
@@ -55,6 +58,38 @@ class SetSellerMarketRequest(BaseModel):
 class SellerMarketResponse(BaseModel):
     seller_id: int
     market_id: int | None
+
+
+class MarketPage(BaseModel):
+    items: list[PrilavokMarket]
+    next_after: int | None
+
+
+class RegisterMarketSellerRequest(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+
+    market_id: TargetId
+    name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+    request_id: UUID4
+
+
+@router.get("/markets", response_model=MarketPage)
+def list_admin_markets(
+    admin: PrilavokAdmin, session: DbSession, limit: PageLimit = 50, after_id: Cursor | None = None,
+) -> MarketPage:
+    rows = PrilavokAccess(session).list_admin_markets(admin, after_id=after_id or 0, limit=limit + 1)
+    return MarketPage(items=rows[:limit], next_after=rows[limit - 1].market_id if len(rows) > limit else None)
+
+
+@router.post("/sellers", response_model=PrilavokSeller)
+def register_market_seller(
+    payload: RegisterMarketSellerRequest, admin: PrilavokAdmin, session: DbSession,
+) -> PrilavokSeller:
+    seller = PrilavokAccess(session).register_market_seller(
+        admin, market_id=payload.market_id, name=payload.name, request_id=str(payload.request_id),
+    )
+    session.commit()
+    return seller
 
 
 @router.get("/access", response_model=GrantPage)

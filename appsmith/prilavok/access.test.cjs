@@ -34,6 +34,7 @@ function setup(initialActor = "admin_gm", pageSize = 100, wrapErrors = false) {
     return authorizationBinding.runInContext(bindings);
   };
   const sellerMarkets = new Map(sellers.map(({ seller_id, market_id }) => [seller_id, market_id]));
+  const registrations = new Map();
   const permissions = new Map(Object.entries(actors));
   let localModel = {};
   let onReady;
@@ -97,6 +98,30 @@ function setup(initialActor = "admin_gm", pageSize = 100, wrapErrors = false) {
       const visible = grants.filter((grant) => grant.grant_id > after && canManage(grant.seller_id));
       const items = visible.slice(0, pageSize);
       return { status: 200, body: { items, next_after: visible.length > items.length ? items.at(-1).grant_id : null } };
+    }
+    if (name === "ListSellers") {
+      assert.ok(global);
+      return { status: 200, body: { sellers } };
+    }
+    if (name === "ListMarkets") {
+      assert.ok(global);
+      return { status: 200, body: { markets: [{ id: marketA, name: "Дорогомиловский рынок",
+        address: "Москва, улица Можайский Вал, 10" }] } };
+    }
+    if (name === "ListRegistrationMarkets") {
+      const items = fixture.markets.filter((market) => global || admin.market_ids.includes(market.market_id))
+        .map((market) => ({ market_id: market.market_id, market_name: market.name, market_address: "Город" }));
+      return { status: 200, body: { items, next_after: null } };
+    }
+    if (name === "RegisterMarketSeller") {
+      const { name: sellerName, market_id, request_id } = params.payload;
+      if (!global && !admin.market_ids.includes(market_id)) {
+        return deny(403, "ACCESS_DENIED", "Нет доступа к этой операции");
+      }
+      if (!registrations.has(request_id)) {
+        registrations.set(request_id, { seller_id: 2 ** 52 + registrations.size, name: sellerName, market_id });
+      }
+      return { status: 200, body: registrations.get(request_id) };
     }
     if (name === "GrantAccess") {
       const body = params.payload;
@@ -175,6 +200,10 @@ function setup(initialActor = "admin_gm", pageSize = 100, wrapErrors = false) {
     },
     AdminMe: query("AdminMe"),
     ListAccess: query("ListAccess"),
+    ListSellers: query("ListSellers"),
+    ListMarkets: query("ListMarkets"),
+    ListRegistrationMarkets: query("ListRegistrationMarkets"),
+    RegisterMarketSeller: query("RegisterMarketSeller"),
     GrantAccess: query("GrantAccess"),
     RevokeAccess: query("RevokeAccess"),
   });
@@ -190,7 +219,10 @@ function setup(initialActor = "admin_gm", pageSize = 100, wrapErrors = false) {
     vm.runInNewContext(html.match(/<script>([\s\S]+)<\/script>/)[1], {
       document: { getElementById: (id) => elements.get(id), createElement: () => new Element() },
       appsmith: widget,
-      crypto: { getRandomValues: (buffer) => buffer.fill(++nonce) },
+      crypto: {
+        getRandomValues: (buffer) => buffer.fill(++nonce),
+        randomUUID: () => "00000000-0000-4000-8000-" + String(++nonce).padStart(12, "0"),
+      },
       setTimeout: (callback) => { timers.set(++timerId, callback); return timerId; },
       clearTimeout: (id) => timers.delete(id),
     });
@@ -233,6 +265,44 @@ function setup(initialActor = "admin_gm", pageSize = 100, wrapErrors = false) {
     rethrowBridgeErrors() { receive = (error) => { throw error; }; },
   };
 }
+
+test("global admin sees target names and market locality, with IDs if a directory is unavailable", async () => {
+  const view = setup();
+  await view.flush();
+  assert.equal(view.rows()[0][3], sellers[0].name);
+  assert.equal(view.rows()[1][3], "Дорогомиловский рынок (Москва)");
+  view.selectRevoke(1);
+  assert.match(view.el("confirm-text").textContent, /Дорогомиловский рынок \(Москва\)/);
+  view.el("cancel-revoke").fire("click");
+
+  view.fail("ListMarkets", { status: 503, body: {} });
+  view.el("reload").fire("click");
+  await view.flush();
+  assert.equal(view.rows()[0][3], sellers[0].name);
+  assert.equal(view.rows()[1][3], "Рынок #" + marketA);
+});
+
+test("market admins can register sellers on assigned markets and retry the same request", async () => {
+  const view = setup("admin_a");
+  await view.flush();
+  assert.equal(view.el("register-form").hidden, false);
+  assert.deepEqual(view.el("register-market").children.map(({ value }) => value), ["", String(marketA)]);
+  view.el("register-market").value = String(marketA);
+  view.el("register-name").value = "  Торговая точка  ";
+  view.fail("RegisterMarketSeller", { status: 503, body: {} });
+  view.el("register-form").fire("submit");
+  await view.flush();
+  view.fail(null);
+  view.el("register-form").fire("submit");
+  await view.flush();
+  const [first, retry] = view.calls.filter((call) => call.name === "RegisterMarketSeller");
+  assert.deepEqual(retry.payload, first.payload);
+  assert.equal(first.payload.name, "Торговая точка");
+  assert.equal(first.payload.market_id, marketA);
+  assert.match(view.el("notice").textContent, /Торговая точка/);
+  assert.equal(view.el("target-id").value, String(2 ** 52));
+  assert.equal(view.el("register-name").value, "");
+});
 
 test("the password form opens distinct memory-only admin sessions and clears the password on submit", async () => {
   const view = setup(null);
@@ -282,14 +352,17 @@ test("global admin lists, issues and revokes both targets with the personal sess
     view.el("grant-form").fire("submit");
     await view.flush();
     const grant = view.grants.at(-1);
-    assert.deepEqual(view.calls.slice(-3).map((call) => call.name), ["GrantAccess", "AdminMe", "ListAccess"]);
-    assert.deepEqual(view.calls.at(-3).payload, { telegram_user_id: telegramId, [target + "_id"]: id, username: "pilot_user" });
+    const recent = view.calls.slice(-6);
+    assert.deepEqual(recent.map((call) => call.name), [
+      "GrantAccess", "AdminMe", "ListAccess", "ListSellers", "ListMarkets", "ListRegistrationMarkets",
+    ]);
+    assert.deepEqual(recent[0].payload, { telegram_user_id: telegramId, [target + "_id"]: id, username: "pilot_user" });
     assert.equal(view.el("telegram-id").value, "");
     assert.ok(view.rows().some((row) => row[0] === String(grant.grant_id)));
     view.selectRevoke(view.rows().length - 1);
     assert.match(view.el("confirm-text").textContent, new RegExp(String(telegramId)));
     view.el("cancel-revoke").fire("click");
-    assert.equal(view.calls.at(-1).name, "ListAccess");
+    assert.equal(view.calls.at(-1).name, "ListRegistrationMarkets");
     view.revoke(view.rows().length - 1);
     await view.flush();
     assert.equal(grant.active, false);
@@ -310,7 +383,7 @@ test("valid repeat or reactivation uses the same grant and preserves an omitted 
   view.fill("seller", sellerA, "");
   view.el("grant-form").fire("submit");
   await view.flush();
-  assert.equal(view.calls.at(-3).payload.username, undefined);
+  assert.equal(view.calls.findLast((call) => call.name === "GrantAccess").payload.username, undefined);
   assert.equal(view.grants.at(-1).grant_id, issued.grant_id);
   assert.ok(issued.active);
   assert.equal(issued.username, "pilot_user");

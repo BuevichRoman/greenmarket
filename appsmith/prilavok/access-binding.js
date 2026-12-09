@@ -79,6 +79,49 @@ export default {
     };
   },
 
+  async labelTargets(items, sessionId) {
+    const [sellerResult, marketResult] = await Promise.all([
+      items.some((item) => item.seller_id != null)
+        ? this.run(() => ListSellers, { sessionId }, [200]).catch(() => null)
+        : null,
+      items.some((item) => item.market_id != null)
+        ? this.run(() => ListMarkets, { sessionId }, [200]).catch(() => null)
+        : null,
+    ]);
+    const sellerRows = sellerResult?.body?.sellers;
+    const marketRows = marketResult?.body?.markets;
+    const sellers = new Map(Array.isArray(sellerRows) ? sellerRows.map((row) => [row.seller_id, row]) : []);
+    const markets = new Map(Array.isArray(marketRows) ? marketRows.map((row) => [row.id, row]) : []);
+
+    return items.map((item) => {
+      const market = markets.get(item.market_id);
+      const target = item.seller_id == null ? market : sellers.get(item.seller_id);
+      const name = typeof target?.name === "string" ? target.name.trim() : "";
+      if (!name) return item;
+      const locality = typeof market?.address === "string" ? market.address.split(",", 1)[0].trim() : "";
+      return { ...item, target_label: locality ? name + " (" + locality + ")" : name };
+    });
+  },
+
+  async listRegistrationMarkets(sessionId) {
+    const markets = [];
+    let afterId = null;
+    do {
+      const suffix = "?limit=100" + (afterId === null ? "" : "&after_id=" + afterId);
+      const { body } = await this.run(() => ListRegistrationMarkets, { sessionId, suffix }, [200]);
+      const items = body?.items;
+      const next = body?.next_after;
+      if (!Array.isArray(items) || items.some((market) => !this.isId(market?.market_id) ||
+          typeof market.market_name !== "string" || typeof market.market_address !== "string") ||
+          (next !== null && (!this.isId(next) || next <= (afterId ?? 0) || next !== items.at(-1)?.market_id))) {
+        throw { message: "GreenMarket не вернул список рынков. Обновите список." };
+      }
+      markets.push(...items);
+      afterId = next;
+    } while (afterId !== null);
+    return markets;
+  },
+
   async load(sessionId, afterId) {
     let suffix = "?limit=100";
     if (afterId !== null) {
@@ -108,11 +151,29 @@ export default {
     if (role === "market" && items.some((item) => item?.market_id != null)) {
       throw { status: 403, message: "Полномочия изменились. Обновите список." };
     }
-    return { status, role, items, nextAfter };
+    const [labeledItems, registrationMarkets] = await Promise.all([
+      role === "global" ? this.labelTargets(items, sessionId) : items,
+      this.listRegistrationMarkets(sessionId).catch(() => null),
+    ]);
+    return { status, role, items: labeledItems, nextAfter, registrationMarkets };
   },
 
   async execute(request, sessionId) {
     if (request.kind === "load") return this.load(sessionId, request.afterId);
+    if (request.kind === "register") {
+      const input = request.input;
+      const name = typeof input?.name === "string" ? input.name.trim() : "";
+      if (!name || [...name].length > 200) throw { status: 422, message: "Введите имя продавца до 200 символов." };
+      const payload = {
+        name, market_id: this.parseId(input.marketId, Number.MAX_SAFE_INTEGER, "ID рынка"),
+        request_id: input.requestId,
+      };
+      const { body, status } = await this.run(() => RegisterMarketSeller, { sessionId, payload }, [200]);
+      if (!this.isId(body?.seller_id) || body?.market_id !== payload.market_id || body?.name !== name) {
+        throw { message: "GreenMarket не подтвердил регистрацию. Повторите запрос." };
+      }
+      return { status, seller: body };
+    }
     if (request.kind === "grant") {
       const payload = this.grantPayload(request.input);
       const { body, status } = await this.run(() => GrantAccess, { sessionId, payload }, [200, 201]);
