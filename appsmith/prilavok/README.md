@@ -18,7 +18,7 @@
 } }}
 ```
 
-5. Добавьте четыре обычных REST API-запроса Appsmith с режимом **Manual** и таймаутом 8 секунд на запрос. `BASE` ниже замените фиксированным тестовым адресом. В настройках каждого запроса добавьте `Authorization` со следующим значением.
+5. Добавьте REST API-запросы Appsmith с режимом **Manual** и таймаутом 8 секунд на запрос. `BASE` ниже замените фиксированным тестовым адресом. В настройках каждого запроса добавьте `Authorization` со следующим значением.
 
 ```js
 {{ appsmith.store.prilavokAdminSession?.id === this.params.sessionId
@@ -31,10 +31,18 @@
 |---|---|---|
 | `ListAccess` | `GET BASE/api/v1/admin/prilavok/access{{this.params.suffix}}` | |
 | `AdminMe` | `GET BASE/api/v1/admin/me` | |
+| `ListSellers` | `GET BASE/api/v1/admin/sellers` | |
+| `ListMarkets` | `GET BASE/api/v1/admin/markets` | |
+| `ListRegistrationMarkets` | `GET BASE/api/v1/admin/prilavok/markets{{this.params.suffix}}` | |
+| `RegisterMarketSeller` | `POST BASE/api/v1/admin/prilavok/sellers` | Body → JSON `{{ this.params.payload }}` и `Content-Type: application/json` |
 | `GrantAccess` | `POST BASE/api/v1/admin/prilavok/access` | Body → JSON `{{ this.params.payload }}` и `Content-Type: application/json` |
 | `RevokeAccess` | `DELETE BASE/api/v1/admin/prilavok/access/{{this.params.grantId}}` | |
 
 Для тестового входа в виджете есть поле пароля. Оно очищается при отправке. Персональный токен GM передаётся обработчику `onSessionChange` через контекст события. После перезагрузки страницы нужно снова войти. Кнопка «Выйти» очищает текущую сессию Appsmith и её ответ в памяти.
+
+Форма «Добавить продавца» загружает активные рынки, доступные текущему администратору. Сервер повторно проверяет назначение при регистрации. Нужны рынок и имя продавца. Полученный ID можно сразу использовать в форме выдачи доступа. При повторе запроса с теми же данными сервер возвращает тот же ID.
+
+Глобальная роль читает справочники для названий целей привязок. Для рынка в скобках показывается первый сегмент адреса. У импортированных рынков он содержит город. При отсутствии записи или недоступности справочника виджет показывает ID. Для ограниченной роли сохраняется список привязок по ID.
 
 Appsmith выполняет REST-запросы из приложения. Биндинг повторно читает актуальный объект запроса после завершения и извлекает статус и ошибку из ответа REST-адаптера. Для отзыва ожидается `204` без тела. Перед чтением страницы проверяется `/admin/me`. На этой базе `200` с `admin_id` означает глобальную роль, а `403 ADMIN_ACCESS_DENIED` от этого маршрута означает рыночную роль. Результат показывается после успешного `GET` списка. Актуальную область при каждом действии проверяет GM. [Custom Widget](https://docs.appsmith.com/reference/widgets/custom) · [Query Object](https://docs.appsmith.com/reference/appsmith-framework/query-object) · [REST API](https://docs.appsmith.com/connect-data/reference/rest-api)
 

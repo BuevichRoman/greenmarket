@@ -1,4 +1,5 @@
 import json
+from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from app.main import app
 ADMIN = "/api/v1/admin"
 ACCESS = f"{ADMIN}/prilavok/access"
 SELLERS = "/api/v1/prilavok/sellers"
+MARKETS = "/api/v1/prilavok/markets"
 SERVICE_TOKEN = "test-prilavok-service"
 FIXTURE_PATH = Path(__file__).resolve().parents[2] / "docs/superpowers/fixtures/prilavok-v1/cases.json"
 CASES = json.loads(FIXTURE_PATH.read_text(encoding="utf-8"))
@@ -91,6 +93,24 @@ def test_seller_list_accepts_a_verified_unlinked_actor(client):
     assert response.json() == {"items": [], "next_after": None}
 
 
+def test_seller_list_can_include_market_address_without_changing_the_default(monkeypatch):
+    from dataclasses import make_dataclass
+
+    seller = make_dataclass("SellerLocation", ["seller_id", "name", "market_id", "market_name", "market_address"])(
+        101, "Продавец", 10, "Даниловский рынок", "Москва, Мытная улица, 74",
+    )
+    monkeypatch.setitem(settings.__dict__, "prilavok_enabled", True)
+    monkeypatch.setitem(settings.__dict__, "prilavok_service_token", SecretStr(SERVICE_TOKEN))
+    monkeypatch.setitem(app.dependency_overrides, get_session, lambda: None)
+    with patch("app.application.prilavok_access.PrilavokAccess.list_sellers", return_value=[seller]), TestClient(app) as api:
+        default = api.get(SELLERS, headers=bot("operator_a"))
+        with_address = api.get(SELLERS, params={"include_market_address": True}, headers=bot("operator_a"))
+
+    assert default.status_code == with_address.status_code == 200
+    assert "market_address" not in default.json()["items"][0]
+    assert with_address.json()["items"][0]["market_address"] == "Москва, Мытная улица, 74"
+
+
 @pytest.fixture
 def pilot(client, committing_session, monkeypatch):
     from app.application.prilavok_access import replace_market_admin_markets
@@ -138,6 +158,85 @@ def pilot(client, committing_session, monkeypatch):
 
 def read_catalog(client, seller_id, actor):
     return client.get(f"{SELLERS}/{seller_id}/offers", headers=bot(actor))
+
+
+def test_market_admin_registers_seller_without_platform_account(client, pilot, committing_session):
+    markets, sellers, _, gm, admin_a, admin_b, _ = pilot
+    path = f"{ADMIN}/prilavok/sellers"
+    payload = {
+        "market_id": markets[10],
+        "name": "  Овощная лавка  ",
+        "request_id": "d4c08277-1369-49d5-8338-8f66d576e5dc",
+    }
+
+    listed = client.get(f"{ADMIN}/prilavok/markets", headers=admin_a).json()["items"]
+    assert [market["market_id"] for market in listed] == [markets[10]]
+    error_is(client.post(path, json=payload), 401, "UNAUTHENTICATED")
+    error_is(client.post(path, json=payload, headers=admin_b), 403, "ACCESS_DENIED")
+    error_is(client.post(path, json={**payload, "name": "   "}, headers=admin_a), 422, "VALIDATION_ERROR")
+    count_users = text("SELECT COUNT(*) FROM users")
+    count_sellers = text("SELECT COUNT(*) FROM Seller")
+    before = [committing_session.scalar(query) for query in (count_users, count_sellers)]
+
+    response = client.post(path, json=payload, headers=admin_a)
+    assert response.status_code == 200, response.text
+    seller = response.json()
+    seller_id = seller["seller_id"]
+    assert 2**52 <= seller_id < 2**53
+    assert seller["name"] == "Овощная лавка"
+    assert seller["market_id"] == markets[10]
+    assert client.post(path, json=payload, headers=admin_a).json() == seller
+    error_is(client.post(path, json={**payload, "name": "Другая лавка"}, headers=admin_a), 409, "REQUEST_CONFLICT")
+    assert [committing_session.scalar(query) for query in (count_users, count_sellers)] == before
+
+    visible = client.get(SELLERS, headers=bot("operator_a")).json()["items"]
+    assert [row["seller_id"] for row in visible if row["name"] == seller["name"]] == [seller_id]
+    assert sellers[101] in {row["seller_id"] for row in visible}
+    assert read_catalog(client, seller_id, "operator_a").status_code == 200
+    error_is(read_catalog(client, seller_id, "operator_b"), 403, "ACCESS_DENIED")
+
+    with patch("app.api.v1.prilavok_manage.SessionLocal", return_value=nullcontext(committing_session)):
+        created = client.post(
+            f"{SELLERS}/{seller_id}/manage/offers", headers=bot("operator_a"),
+            files={"manifest": (
+                "manifest.json", json.dumps({"name": "Томаты", "idempotency_key": "new-market-seller"}),
+                "application/json",
+            )},
+        )
+    assert created.status_code == 201, created.text
+    assert [offer["name"] for offer in read_catalog(client, seller_id, "operator_a").json()["items"]] == ["Томаты"]
+    assert grant(client, admin_a, "seller_a1", seller_id=seller_id).status_code == 201
+    assert read_catalog(client, seller_id, "seller_a1").status_code == 200
+    error_is(grant(client, admin_b, "unlinked", seller_id=seller_id), 403, "ACCESS_DENIED")
+
+    committing_session.execute(text("UPDATE Market SET is_active = FALSE WHERE id = :id"), {"id": markets[10]})
+    error_is(client.post(path, json={**payload, "request_id": "62d5c781-334e-44a7-ae52-41663b66417a"},
+                         headers=gm), 403, "ACCESS_DENIED")
+    error_is(read_catalog(client, seller_id, "operator_a"), 403, "ACCESS_DENIED")
+
+
+def test_market_list_includes_only_active_market_grants_even_without_sellers(client, pilot, committing_session):
+    market_ids, _, _, gm, _, _, _ = pilot
+    empty = insert(committing_session, "INSERT INTO Market (name, address) VALUES ('Empty', 'Agadir')")
+    inactive = insert(committing_session, "INSERT INTO Market (name, address) VALUES ('Closed', 'Agadir')")
+    empty_grant = grant(client, gm, "operator_a", market_id=empty).json()["grant_id"]
+    assert grant(client, gm, "operator_a", market_id=inactive).status_code == 201
+    committing_session.execute(text("UPDATE Market SET is_active = FALSE WHERE id = :id"), {"id": inactive})
+
+    error_is(client.get(MARKETS), 401, "UNAUTHENTICATED")
+    first = client.get(MARKETS, params={"limit": 1}, headers=bot("operator_a"))
+    assert first.status_code == 200
+    assert [market["market_id"] for market in first.json()["items"]] == [market_ids[10]]
+    second = client.get(MARKETS, params={"after_id": first.json()["next_after"]}, headers=bot("operator_a"))
+    assert second.json() == {
+        "items": [{"market_id": empty, "market_name": "Empty", "market_address": "Agadir"}],
+        "next_after": None,
+    }
+    assert client.get(MARKETS, headers=bot("seller_a1")).json() == {"items": [], "next_after": None}
+    assert revoke(client, gm, empty_grant).status_code == 204
+    current = client.get(MARKETS, headers=bot("operator_a")).json()
+    assert [market["market_id"] for market in current["items"]] == [market_ids[10]]
+    assert len(client.get(SELLERS, headers=bot("operator_a")).json()["items"]) > 0
 
 
 def catalog_offer_ids(client, seller_id, actor):
@@ -208,8 +307,11 @@ def test_manage_write_checks_market_operator_scope_and_offer_owner(client, pilot
     assert client.get(f"{SELLERS}/{foreign_seller}/manage", headers=bot("operator_ab")).json()["items"][0]["name"] == "Berries"
 
 
-def test_fixture_areas_union_deduplication_and_cursor(client, pilot):
+def test_fixture_areas_union_deduplication_and_cursor(client, pilot, committing_session):
     markets, sellers, _, gm, *_ = pilot
+    address = "Москва, Мытная улица, 74"
+    committing_session.execute(text("UPDATE Market SET address=:address WHERE id=:market_id"),
+                               {"address": address, "market_id": markets[10]})
     assert grant(client, gm, "operator_ab", seller_id=sellers[101]).status_code == 201
     for actor, expected in ACCESS_CASES["initial_visible_sellers"].items():
         response = client.get(SELLERS, headers=bot(actor))
@@ -226,6 +328,9 @@ def test_fixture_areas_union_deduplication_and_cursor(client, pilot):
     rest = client.get(SELLERS, params={"after_id": page["next_after"]}, headers=bot("operator_ab")).json()
     assert [item["seller_id"] for item in rest["items"]] == [sellers[102], sellers[103]]
     assert rest["next_after"] is None
+    located = client.get(SELLERS, params={"include_market_address": True}, headers=bot("operator_a")).json()
+    assert {row["seller_id"] for row in located["items"]} == {sellers[101], sellers[102]}
+    assert {row["market_address"] for row in located["items"]} == {address}
 
 
 def test_profile_edit_move_and_reset_preserve_seller_catalog(client, pilot, committing_session):

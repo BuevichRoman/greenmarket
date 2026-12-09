@@ -34,6 +34,13 @@ def insert_seller(session, name):
     seller_id = session.execute(
         text("INSERT INTO Seller (user_id) VALUES (:user_id)"), {"user_id": user_id}
     ).lastrowid
+    admin_id = session.execute(
+        text("INSERT INTO Administrator (user_id) VALUES (:user_id)"), {"user_id": user_id}
+    ).lastrowid
+    session.execute(text("""
+        INSERT INTO PrilavokSellerMarket (seller_id, platform_seller_id, confirmed_by, confirmed_at)
+        VALUES (:seller_id, :seller_id, :admin_id, UTC_TIMESTAMP(6))
+    """), {"seller_id": seller_id, "admin_id": admin_id})
     return seller_id, user_id
 
 
@@ -346,5 +353,7 @@ def test_busy_submission_lock_returns_nowait_error():
         with SessionLocal.begin() as cleanup:
             cleanup.execute(text("DELETE FROM PrilavokOffer WHERE seller_id = :id"), {"id": seller_id})
             cleanup.execute(text("DELETE FROM PrilavokSubmission WHERE seller_id = :id"), {"id": seller_id})
+            cleanup.execute(text("DELETE FROM PrilavokSellerMarket WHERE seller_id = :id"), {"id": seller_id})
             cleanup.execute(text("DELETE FROM Seller WHERE id = :id"), {"id": seller_id})
+            cleanup.execute(text("DELETE FROM Administrator WHERE user_id = :id"), {"id": user_id})
             cleanup.execute(text("DELETE FROM users WHERE id_user = :id"), {"id": user_id})
