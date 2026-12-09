@@ -219,10 +219,7 @@ function setup(initialActor = "admin_gm", pageSize = 100, wrapErrors = false) {
     vm.runInNewContext(html.match(/<script>([\s\S]+)<\/script>/)[1], {
       document: { getElementById: (id) => elements.get(id), createElement: () => new Element() },
       appsmith: widget,
-      crypto: {
-        getRandomValues: (buffer) => buffer.fill(++nonce),
-        randomUUID: () => "00000000-0000-4000-8000-" + String(++nonce).padStart(12, "0"),
-      },
+      crypto: { getRandomValues: (buffer) => buffer.fill(++nonce) },
       setTimeout: (callback) => { timers.set(++timerId, callback); return timerId; },
       clearTimeout: (id) => timers.delete(id),
     });
@@ -299,6 +296,7 @@ test("market admins can register sellers on assigned markets and retry the same 
   assert.deepEqual(retry.payload, first.payload);
   assert.equal(first.payload.name, "Торговая точка");
   assert.equal(first.payload.market_id, marketA);
+  assert.match(first.payload.request_id, /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
   assert.match(view.el("notice").textContent, /Торговая точка/);
   assert.equal(view.el("target-id").value, String(2 ** 52));
   assert.equal(view.el("register-name").value, "");
