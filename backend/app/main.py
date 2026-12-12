@@ -2,6 +2,9 @@ from fastapi import Depends, FastAPI
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
+from starlette.datastructures import MutableHeaders
+from starlette.middleware.gzip import GZipMiddleware
+from starlette.types import Message, Receive, Scope, Send
 from sqlalchemy import text
 from sqlalchemy.exc import OperationalError
 from sqlalchemy.orm import Session
@@ -25,10 +28,28 @@ from app.application.prilavok_access import PrilavokAccessError
 from app.core.deployed_commit import read_deployed_commit
 from app.infrastructure.database import get_session
 
+
+class OpenAPIDelivery(GZipMiddleware):
+    """Stream the schema through nginx even when the client requests identity encoding."""
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or scope["path"] != scope["app"].openapi_url:
+            await self.app(scope, receive, send)
+            return
+
+        async def send_schema(message: Message) -> None:
+            if message["type"] == "http.response.start":
+                MutableHeaders(scope=message)["X-Accel-Buffering"] = "no"
+            await send(message)
+
+        await super().__call__(scope, receive, send_schema)
+
+
 app = FastAPI(
     title="GreenMarket Backend",
     version="1.0.0",
 )
+app.add_middleware(OpenAPIDelivery, compresslevel=5)
 app.add_middleware(
     CORSMiddleware,
     # Фронтендов у продукта несколько и они множатся: Customer UI Андрея
