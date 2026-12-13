@@ -215,6 +215,41 @@ def test_market_admin_registers_seller_without_platform_account(client, pilot, c
     error_is(read_catalog(client, seller_id, "operator_a"), 403, "ACCESS_DENIED")
 
 
+def test_rename_seller_is_scoped_and_preserves_registration_and_access(client, pilot, committing_session):
+    markets, sellers, _, gm, admin_a, admin_b, _ = pilot
+    path = f"{ADMIN}/prilavok/sellers"
+    payload = {"market_id": markets[10], "name": "Лавка", "request_id": "f1b46c62-2ee6-45fa-80ba-4a56e6bf1c26"}
+    seller = client.post(path, headers=admin_a, json=payload).json()
+    seller_id = seller["seller_id"]
+    url = f"{path}/{seller_id}"
+    name = {"name": "  Овощная лавка  "}
+
+    error_is(client.patch(url, json=name), 401, "UNAUTHENTICATED")
+    error_is(client.patch(url, headers=admin_b, json=name), 403, "ACCESS_DENIED")
+    error_is(client.patch(f"{path}/{2**53 - 1}", headers=gm, json=name), 404, "NOT_FOUND")
+    for invalid in ({}, {"name": "  "}, {"name": None}, {"name": "я" * 201}, {**name, "market_id": markets[10]}):
+        error_is(client.patch(url, headers=admin_a, json=invalid), 422, "VALIDATION_ERROR")
+
+    for headers in (admin_a, gm):
+        response = client.patch(url, headers=headers, json=name)
+        assert response.status_code == 200, response.text
+        assert response.json() == {"seller_id": seller_id, "name": "Овощная лавка"}
+    assert client.post(path, headers=admin_a, json=payload).json() == seller
+    visible = client.get(SELLERS, headers=bot("operator_a")).json()["items"]
+    assert [row["name"] for row in visible if row["seller_id"] == seller_id] == ["Овощная лавка"]
+    assert read_catalog(client, seller_id, "operator_a").status_code == 200
+
+    platform_id = sellers[101]
+    account = text("SELECT u.name FROM users u JOIN Seller s ON s.user_id = u.id_user WHERE s.id = :id")
+    original = committing_session.scalar(account, {"id": platform_id})
+    assert client.patch(f"{path}/{platform_id}", headers=admin_a, json=name).status_code == 200
+    assert committing_session.scalar(account, {"id": platform_id}) == original
+    visible = client.get(SELLERS, headers=bot("seller_a1")).json()["items"]
+    assert [row["name"] for row in visible if row["seller_id"] == platform_id] == ["Овощная лавка"]
+    committing_session.execute(text("UPDATE Market SET is_active = FALSE WHERE id = :id"), {"id": markets[10]})
+    error_is(client.patch(url, headers=admin_a, json=name), 403, "ACCESS_DENIED")
+
+
 def test_market_list_includes_only_active_market_grants_even_without_sellers(client, pilot, committing_session):
     market_ids, _, _, gm, _, _, _ = pilot
     empty = insert(committing_session, "INSERT INTO Market (name, address) VALUES ('Empty', 'Agadir')")
