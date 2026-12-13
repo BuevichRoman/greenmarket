@@ -59,9 +59,10 @@ class PrilavokGrant:
 # Both listing and returning a specific seller use the same permission predicate.
 # Direct grants rely on participation. Only operator access depends on an active market.
 _VISIBLE_SELLERS = """
-    SELECT p.seller_id, COALESCE(v.name, u.name) AS name,
+    SELECT p.seller_id, COALESCE(d.name, v.name, u.name) AS name,
            p.market_id, m.name AS market_name, m.address AS market_address
     FROM PrilavokSellerMarket p
+    LEFT JOIN PrilavokSellerDisplayName d ON d.seller_id = p.seller_id
     LEFT JOIN PrilavokMarketSeller v ON v.seller_id = p.market_seller_id
     LEFT JOIN Seller s ON s.id = p.seller_id AND p.market_seller_id IS NULL
     LEFT JOIN users u ON u.id_user = s.user_id
@@ -159,6 +160,21 @@ class PrilavokAccess:
         if previous != (market_id, name):
             raise PrilavokAccessError(409, "REQUEST_CONFLICT", "Эта регистрация уже сохранена с другими данными")
         return PrilavokSeller(seller_id=seller_id, name=name, **market)
+
+    def rename_seller(self, admin: AdminAccess, seller_id: int, name: str) -> None:
+        self._lock_admin(admin)
+        if admin.is_prilavok_market_admin:
+            self._require_delegated_seller(admin.admin_id, seller_id)
+        elif self.session.execute(text("""
+            SELECT seller_id FROM PrilavokSellerMarket WHERE seller_id = :id FOR UPDATE
+        """), {"id": seller_id}).scalar_one_or_none() is None:
+            raise not_found()
+
+        self.session.execute(text("""
+            INSERT INTO PrilavokSellerDisplayName (seller_id, name, updated_by, updated_at)
+            VALUES (:seller_id, :name, :admin_id, UTC_TIMESTAMP(6))
+            ON DUPLICATE KEY UPDATE name = :name, updated_by = :admin_id, updated_at = UTC_TIMESTAMP(6)
+        """), {"seller_id": seller_id, "name": name, "admin_id": admin.admin_id})
 
     def list_sellers(self, telegram_user_id: int, *, after_id: int, limit: int) -> list[PrilavokSeller]:
         rows = self.session.execute(text(_VISIBLE_SELLERS.format(grant_lock="") + """

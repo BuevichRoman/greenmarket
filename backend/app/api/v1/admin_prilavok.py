@@ -65,11 +65,19 @@ class MarketPage(BaseModel):
     next_after: int | None
 
 
-class RegisterMarketSellerRequest(BaseModel):
+class SellerNameRequest(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
-    market_id: TargetId
     name: Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=200)]
+
+
+class SellerNameResponse(BaseModel):
+    seller_id: int
+    name: str
+
+
+class RegisterMarketSellerRequest(SellerNameRequest):
+    market_id: TargetId
     request_id: UUID4
 
 
@@ -90,6 +98,19 @@ def register_market_seller(
     )
     session.commit()
     return seller
+
+
+@router.patch("/sellers/{seller_id}", response_model=SellerNameResponse)
+def rename_seller(
+    seller_id: RouteId, payload: SellerNameRequest, admin: PrilavokAdmin, session: DbSession,
+) -> SellerNameResponse:
+    """Изменить имя продавца в «Прилавке» без изменения учётной записи платформы.
+
+    Администратор рынка может переименовывать продавцов своих действующих рынков.
+    """
+    PrilavokAccess(session).rename_seller(admin, seller_id, payload.name)
+    session.commit()
+    return SellerNameResponse(seller_id=seller_id, name=payload.name)
 
 
 @router.get("/access", response_model=GrantPage)
